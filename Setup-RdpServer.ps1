@@ -1,16 +1,20 @@
 ﻿#Requires -Version 5.1
 <#
 .SYNOPSIS
-    将 Windows 11 LTSC (en-US) 配置为面向公网的远程桌面服务器 —— 交互式脚本。
+    把 Windows Server 2025 Standard (Desktop Experience) 的 VPS 配置成多人远程桌面服务器 —— 交互式脚本。
 
 .DESCRIPTION
-    菜单式执行，每一步都可单独运行、重复运行：
+    目标是多人远程桌面的使用体验和安全性。菜单式执行，每一步都可单独运行、重复运行；
+    Server 默认已满足的配置会被检测到并跳过，不重复写入。
       1) 系统语言与区域改为简体中文（含欢迎屏幕、新用户、已有的其他用户）
-      2) 远程桌面：改端口（默认 13389）、强制 NLA/TLS、防火墙规则
-      3) 防爆破：关闭账户锁定（避免被攻击者刷到账户被锁），改为按来源 IP 自动封禁
-      4) 安装 OpenSSH Server 并改端口（默认 10022）
-      5) 新增远程桌面用户
-      6) 服务器化调优：电源、防火墙基线、更新重启时段
+      2) 远程桌面：改端口（默认 13389）、NLA/TLS、防火墙规则、会话超时
+      3) 多用户会话：安装 RD 会话主机角色并配置授权（超过 2 人同时在线时需要）
+      4) 防爆破：关闭账户锁定（避免被攻击者刷到账户被锁），改为按来源 IP 自动封禁
+      5) 启用 OpenSSH Server 并改端口（默认 10022）
+      6) 新增远程桌面用户
+      7) 内存与系统占用：分页文件、内存压缩、后台服务
+      8) 浏览器：关闭广告与推荐内容，降低多人同时使用时的内存占用
+      9) 其他调优：防火墙基线、更新重启时段、电源计划
       R) 撤回：首次运行时自动记录原始配置，之后可逐条恢复
 
 .NOTES
@@ -58,6 +62,76 @@ $GuardTask      = 'ServerGuard'
 $SshdConfig     = Join-Path $env:ProgramData 'ssh\sshd_config'
 $SshAdminKeys   = Join-Path $env:ProgramData 'ssh\administrators_authorized_keys'
 $WuPolicyKey    = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate'
+$MemoryKey      = 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management'
+$ServicesKey    = 'HKLM:\SYSTEM\CurrentControlSet\Services'
+$ServerManagerPolicyKey = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\Server\ServerManager'
+$EdgePolicyKey  = 'HKLM:\SOFTWARE\Policies\Microsoft\Edge'
+$ChromePolicyKey = 'HKLM:\SOFTWARE\Policies\Google\Chrome'
+$HighPerformanceScheme = '8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c'
+
+# 对多人远程桌面服务器没有用处、占用又比较明显的服务。
+# 后四个是"按用户服务"：每登录一个用户就多启动一份，人越多越浪费。
+$SlimServices = @(
+    @{ Name = 'DiagTrack'; Desc = '遥测与诊断数据上报（持续占用 CPU / 磁盘 / 网络）' }
+    @{ Name = 'MapsBroker'; Desc = '离线地图下载管理' }
+    @{ Name = 'OneSyncSvc'; Desc = '邮件 / 联系人 / 日历同步（按用户）' }
+    @{ Name = 'UnistoreSvc'; Desc = '用户数据存储（按用户）' }
+    @{ Name = 'UserDataSvc'; Desc = '用户数据访问（按用户）' }
+    @{ Name = 'PimIndexMaintenanceSvc'; Desc = '联系人索引（按用户）' }
+)
+
+# Edge 组策略：界面里的广告、推荐、推广，以及数据上报
+$EdgeUiPolicies = [ordered]@{
+    HideFirstRunExperience                        = 1   # 跳过首次运行向导
+    NewTabPageContentEnabled                      = 0   # 新标签页不显示 MSN 资讯流
+    NewTabPageHideDefaultTopSites                 = 1   # 隐藏预置/赞助的快捷链接
+    NewTabPageAllowedBackgroundTypes              = 3   # 新标签页不加载背景图
+    NewTabPageBingChatEnabled                     = 0   # 新标签页不显示 Copilot 入口
+    ShowRecommendationsEnabled                    = 0   # 关闭功能推荐与推广通知
+    SpotlightExperiencesAndRecommendationsEnabled = 0   # 关闭"聚焦"推荐
+    PromotionalTabsEnabled                        = 0   # 不弹出整页推广标签
+    MicrosoftEdgeInsiderPromotionEnabled          = 0   # 不推广预览版
+    DefaultBrowserSettingEnabled                  = 0   # 不再提示设为默认浏览器
+    EdgeShoppingAssistantEnabled                  = 0   # 关闭购物助手 / 优惠券
+    ShowMicrosoftRewards                          = 0   # 关闭 Rewards
+    HubsSidebarEnabled                            = 0   # 关闭侧边栏（含 Copilot）
+    StandaloneHubsSidebarEnabled                  = 0   # 关闭桌面独立侧边栏
+    ShowAcrobatSubscriptionButton                 = 0   # PDF 阅读器不显示 Acrobat 订阅按钮
+    PersonalizationReportingEnabled               = 0   # 不上报浏览数据用于个性化广告
+    DiagnosticData                                = 0   # 关闭诊断数据
+    UserFeedbackAllowed                           = 0   # 关闭反馈入口
+    AdsSettingForIntrusiveAdsSites                = 2   # 拦截"侵扰性广告"站点上的广告
+}
+
+# Edge 组策略：多人同时使用时的内存占用
+$EdgeMemoryPolicies = [ordered]@{
+    StartupBoostEnabled        = 0     # 禁用启动加速（否则每个登录用户都常驻一组 Edge 进程）
+    BackgroundModeEnabled      = 0     # 关闭浏览器后不保留后台进程
+    NewTabPagePrerenderEnabled = 0     # 不预渲染新标签页
+    SleepingTabsEnabled        = 1     # 启用标签页休眠
+    SleepingTabsTimeout        = 900   # 标签页闲置 15 分钟后休眠
+}
+
+$EdgeTrackingPolicies = [ordered]@{
+    TrackingPrevention = 3             # 跟踪防护：严格
+}
+
+# Chrome 的同类策略（未安装 Chrome 时不起作用，之后安装即生效）
+$ChromePolicies = [ordered]@{
+    PromotionsEnabled                   = 0   # 不显示推广内容
+    PromotionalTabsEnabled              = 0
+    DefaultBrowserSettingEnabled        = 0   # 不再提示设为默认浏览器
+    NTPCardsVisible                     = 0   # 新标签页不显示推荐卡片
+    ShoppingListEnabled                 = 0   # 关闭购物功能
+    PrivacySandboxPromptEnabled         = 0   # 不弹出广告隐私提示
+    PrivacySandboxAdTopicsEnabled       = 0   # 关闭基于兴趣的广告主题
+    PrivacySandboxSiteEnabledAdsEnabled = 0   # 关闭网站建议的广告
+    PrivacySandboxAdMeasurementEnabled  = 0   # 关闭广告效果衡量
+    MetricsReportingEnabled             = 0   # 关闭使用情况统计上报
+    AdsSettingForIntrusiveAdsSites      = 2   # 拦截"侵扰性广告"站点上的广告
+    BackgroundModeEnabled               = 0   # 关闭浏览器后不保留后台进程
+    HighEfficiencyModeEnabled           = 1   # 启用内存节省模式
+}
 $LogonAuditGuid = '{0CCE9215-69AE-11D9-BED3-505054503030}'   # 审核子类别"登录"，用 GUID 指定不受显示语言影响
 $BackupDir      = Join-Path $env:ProgramFiles 'ServerSetup'  # 原始配置快照（普通用户不可写）
 $BaselineFile   = Join-Path $BackupDir 'baseline.json'
@@ -148,6 +222,27 @@ function Set-Reg([string]$Path, [string]$Name, $Value, [string]$Type = 'DWord') 
     New-ItemProperty -Path $Path -Name $Name -Value $Value -PropertyType $Type -Force | Out-Null
 }
 
+# 仅当现值与目标不同时才写入（Server 默认已满足的配置不重复写）；返回是否发生了改动
+function Set-RegIfNeeded([string]$Path, [string]$Name, $Value, [string]$Type = 'DWord') {
+    $current = Get-RegValue $Path $Name
+    if ($null -ne $current -and [string]$current -eq [string]$Value) { return $false }
+    Set-Reg $Path $Name $Value $Type
+    return $true
+}
+
+function Set-RegGroup([string]$Title, [string]$Path, [System.Collections.IDictionary]$Values) {
+    $changed = 0
+    foreach ($name in @($Values.Keys)) {
+        if (Set-RegIfNeeded $Path $name $Values[$name]) { $changed++ }
+    }
+    if ($changed -eq 0) { Write-Ok ('{0}：已是所需配置，无需改动。' -f $Title) }
+    else { Write-Ok ('{0}：已写入 {1} 项，另有 {2} 项原本就符合。' -f $Title, $changed, ($Values.Count - $changed)) }
+}
+
+function New-PolicySpecs([string]$Path, [System.Collections.IDictionary]$Values) {
+    return @(foreach ($name in $Values.Keys) { @{ Path = $Path; Name = $name; Type = 'DWord' } })
+}
+
 function Get-RegValue([string]$Path, [string]$Name) {
     $property = Get-ItemProperty -Path $Path -Name $Name -ErrorAction SilentlyContinue
     if ($null -eq $property) { return $null }
@@ -229,28 +324,29 @@ function Set-FwAllowRule([string]$Name, [string]$DisplayName, [string]$Protocol,
     New-NetFirewallRule @params | Out-Null
 }
 
-# 读取 Windows 授权策略值（只读查询）；读取失败返回 $null
-function Get-LicensePolicy([string]$Name) {
-    try {
-        if (-not ('SrvSetup.Slc' -as [type])) {
-            Add-Type -Namespace SrvSetup -Name Slc -MemberDefinition '[DllImport("slc.dll", CharSet = CharSet.Unicode)] public static extern int SLGetWindowsInformationDWORD(string name, out int value);'
-        }
-        $value = 0
-        if ([SrvSetup.Slc]::SLGetWindowsInformationDWORD($Name, [ref]$value) -ne 0) { return $null }
-        return $value
+# RD 会话主机 / RD 授权 两个角色服务是否已安装（非 Windows Server 上会抛出异常）
+function Get-RdsFeatures {
+    $features = @(Get-WindowsFeature -Name 'RDS-RD-Server', 'RDS-Licensing')
+    return [ordered]@{
+        SessionHost = [bool]($features | Where-Object { $_.Name -eq 'RDS-RD-Server' -and $_.Installed })
+        Licensing   = [bool]($features | Where-Object { $_.Name -eq 'RDS-Licensing' -and $_.Installed })
     }
-    catch { return $null }
 }
 
-# 与"多个用户能否同时在线"相关的系统信息：版本 ID + 远程桌面授权策略
-function Get-MultiSessionSummary {
-    $edition = (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion').EditionID
-    $text = 'EditionID={0}' -f $edition
-    $appServer = Get-LicensePolicy 'TerminalServices-RemoteConnectionManager-AllowAppServerMode'
-    if ($null -ne $appServer) { $text += '，授权策略 AllowAppServerMode={0}' -f $appServer }
-    $limit = (Get-ItemProperty -Path $TsPolicyKey -ErrorAction SilentlyContinue).MaxInstanceCount
-    $text += '，连接数上限={0}' -f $(if ($limit) { $limit } else { '系统默认' })
-    return $text
+function Get-RdsSummary {
+    try {
+        $features = Get-RdsFeatures
+        if (-not $features.SessionHost) { return '管理模式（未安装 RD 会话主机，最多 2 个并发会话）' }
+        $modeText = switch ([string](Get-RegValue $TsPolicyKey 'LicensingMode')) {
+            '2' { '按设备' }
+            '4' { '按用户' }
+            default { '未配置' }
+        }
+        $servers = Get-RegValue $TsPolicyKey 'LicenseServers'
+        if (-not $servers) { $servers = '未配置（120 天宽限期内可用）' }
+        return 'RD 会话主机已安装（并发数不限）；授权模式：{0}；授权服务器：{1}' -f $modeText, $servers
+    }
+    catch { return '无法查询（当前系统不是 Windows Server？）' }
 }
 
 # 本地安全策略（用 secedit 读取，不依赖显示语言）
@@ -281,7 +377,7 @@ function Set-SecPolicyValues([System.Collections.IDictionary]$Values) {
 }
 
 # ---------------------------------------------------------------------------
-# 1) 语言
+# 语言
 # ---------------------------------------------------------------------------
 function Copy-LanguageToOtherProfiles {
     $mySid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
@@ -313,7 +409,7 @@ function Step-Language {
     Write-Title '系统语言与区域 → 简体中文 (zh-CN)'
     $lang = 'zh-CN'
     if (-not (Get-Command Install-Language -ErrorAction SilentlyContinue)) {
-        throw '系统缺少 Install-Language 命令（需要 Windows 11 22H2 及以上版本）。'
+        throw '系统缺少 Install-Language 命令（需要 Windows Server 2025 / Windows 11 22H2 及以上版本）。'
     }
 
     $installed = Get-InstalledLanguage | Where-Object { $_.LanguageId -eq $lang }
@@ -368,7 +464,7 @@ function Step-Language {
 }
 
 # ---------------------------------------------------------------------------
-# 2) 远程桌面
+# 远程桌面
 # ---------------------------------------------------------------------------
 function Restart-RdpService {
     $port = Get-RdpPort
@@ -422,7 +518,7 @@ function Request-RdpRestart([int]$OldPort, [int]$Port) {
 }
 
 function Step-Rdp {
-    Write-Title '远程桌面：端口 / NLA / 防火墙'
+    Write-Title '远程桌面：端口 / NLA / 防火墙 / 会话超时'
     $exclude = @()
     if (Test-SshInstalled) { $exclude += Get-SshPort }
     $oldPort = Get-RdpPort
@@ -431,34 +527,78 @@ function Step-Rdp {
     Write-Host '  可选：只允许指定来源 IP 连接 RDP（公网最有效的防护）。直接回车 = 不限制来源。'
     $allow = @(Read-AddressList '  允许的来源 IP/CIDR（逗号分隔）')
 
-    # 启用远程桌面 + 端口
-    Set-Reg $TsKey 'fDenyTSConnections' 0
-    # 强制网络级别身份验证 (NLA) + TLS + 高加密级别
-    Set-Reg $RdpKey 'UserAuthentication' 1
-    Set-Reg $RdpKey 'SecurityLayer' 2
-    Set-Reg $RdpKey 'MinEncryptionLevel' 3
-    # 每个用户只保留一个会话（断线重连回到原会话）；公网链路保活
-    Set-Reg $TsKey 'fSingleSessionPerUser' 1
-    Set-Reg $TsPolicyKey 'KeepAliveEnable' 1
-    Set-Reg $TsPolicyKey 'KeepAliveInterval' 1
-    # 多用户：取消连接数上限，让不同用户的会话可以并存（能否真正同时在线取决于系统版本授权，见菜单 S）
-    Set-Reg $TsPolicyKey 'MaxInstanceCount' 999999
-    $keepHours = Read-Int '已断开的会话保留多少小时后自动注销以释放内存？（0 = 永不注销）' 0 0 168
+    if (Set-RegIfNeeded $TsKey 'fDenyTSConnections' 0) { Write-Ok '已启用远程桌面。' }
+    else { Write-Ok '远程桌面已处于启用状态。' }
+    # 网络级别身份验证 (NLA) + TLS + 高加密级别；连接保活用于公网链路
+    Set-RegGroup 'NLA / TLS / 加密级别' $RdpKey ([ordered]@{ UserAuthentication = 1; SecurityLayer = 2; MinEncryptionLevel = 3 })
+    Set-RegGroup '连接保活' $TsPolicyKey ([ordered]@{ KeepAliveEnable = 1; KeepAliveInterval = 1 })
+
+    # 会话超时：多人共用时，闲置和断开的会话是内存的最大占用者
+    Write-Host '  会话超时（多人共用时用来回收闲置会话占用的内存；注销会结束该用户仍在运行的程序）：'
+    $idleMinutes = Read-Int '  会话空闲多少分钟后自动断开？（0 = 不限制，建议 60~240）' 0 0 1440
+    $keepHours = Read-Int '  已断开的会话保留多少小时后自动注销？（0 = 永不注销，建议 24~72）' 0 0 168
+    if ($idleMinutes -gt 0) { Set-Reg $TsPolicyKey 'MaxIdleTime' ($idleMinutes * 60000) }
+    else { Remove-ItemProperty -Path $TsPolicyKey -Name 'MaxIdleTime' -ErrorAction SilentlyContinue }
     if ($keepHours -gt 0) { Set-Reg $TsPolicyKey 'MaxDisconnectionTime' ($keepHours * 3600000) }
     else { Remove-ItemProperty -Path $TsPolicyKey -Name 'MaxDisconnectionTime' -ErrorAction SilentlyContinue }
-    Write-Ok ('已启用远程桌面，端口 {0}，强制 NLA + TLS。' -f $port)
 
     Set-RdpPort $port $allow
     if ($allow.Count -gt 0) { Write-Ok ('防火墙：已放行 TCP/UDP {0}，仅限来源 {1}' -f $port, ($allow -join ', ')) }
     else { Write-Ok ('防火墙：已放行 TCP/UDP {0}（任意来源）' -f $port) }
 
-    Write-Note ('请确认云厂商安全组 / 路由器端口映射也已放行 TCP+UDP {0}，否则改端口后将无法连入。' -f $port)
+    Write-Note ('请确认 VPS 服务商的安全组 / 防火墙也已放行 TCP+UDP {0}，否则改端口后将无法连入。' -f $port)
 
     Request-RdpRestart $oldPort $port
 }
 
 # ---------------------------------------------------------------------------
-# 3) 防爆破
+# 多用户会话：RD 会话主机与授权
+# ---------------------------------------------------------------------------
+function Step-MultiUser {
+    Write-Title '多用户会话：RD 会话主机与授权'
+    $features = Get-RdsFeatures
+    Write-Host '  Windows Server 默认处于"管理远程桌面"模式：最多 2 个并发会话，无需额外授权。'
+    Write-Host '  超过 2 人同时在线，需要安装"RD 会话主机"角色，并为每个用户或设备购买 RDS CAL；'
+    Write-Host '  安装后未配置授权服务器时有 120 天宽限期，到期后会拒绝连接。'
+
+    if ($features.SessionHost) { Write-Ok 'RD 会话主机角色已安装。' }
+    else {
+        if (-not (Read-YesNo '需要 2 人以上同时在线：安装 RD 会话主机角色？（安装后需要重启）' $false)) {
+            Write-Info '保持管理模式（最多 2 个并发会话）。'
+            return
+        }
+        Write-Info '正在安装 RD 会话主机角色，可能需要几分钟...'
+        Install-WindowsFeature -Name 'RDS-RD-Server' | Out-Null
+        $script:RebootNeeded = $true
+        Write-Ok 'RD 会话主机角色已安装，重启后生效。'
+    }
+
+    Write-Host ''
+    Write-Host '  授权配置：还没有 RDS CAL 可以先跳过，在 120 天宽限期内补上。'
+    if (-not (Read-YesNo '现在配置 RDS 授权模式和授权服务器？' $false)) { return }
+
+    Write-Host '    1) 按设备 (Per Device)：未加入域的独立服务器请选这个'
+    Write-Host '    2) 按用户 (Per User)：需要 Active Directory 域'
+    $mode = if ((Read-Int '  授权模式' 1 1 2) -eq 1) { 2 } else { 4 }
+
+    $server = ''
+    if ($features.Licensing) { $server = $env:COMPUTERNAME }
+    elseif (Read-YesNo '  在本机安装 RD 授权服务，把本机作为授权服务器？' $true) {
+        Write-Info '正在安装 RD 授权服务...'
+        Install-WindowsFeature -Name 'RDS-Licensing' -IncludeManagementTools | Out-Null
+        $server = $env:COMPUTERNAME
+    }
+    if ($server) { $server = Read-Default '  授权服务器主机名' $server }
+    else { $server = (Read-Host '  授权服务器主机名或 IP（回车跳过）').Trim() }
+
+    Set-Reg $TsPolicyKey 'LicensingMode' $mode
+    if ($server) { Set-Reg $TsPolicyKey 'LicenseServers' $server 'String' }
+    Write-Ok ('授权模式：{0}；授权服务器：{1}' -f $(if ($mode -eq 2) { '按设备' } else { '按用户' }), $(if ($server) { $server } else { '未指定' }))
+    Write-Note '授权服务器还需要在"RD 授权管理器"(licmgr.exe) 中激活并安装购买的 CAL，这一步需手动完成。'
+}
+
+# ---------------------------------------------------------------------------
+# 防爆破
 # ---------------------------------------------------------------------------
 # 写入 C:\Program Files\ServerGuard\guard.ps1，由计划任务以 SYSTEM 身份每分钟运行一次。
 $GuardSource = @'
@@ -717,36 +857,54 @@ function Install-Guard([int]$Threshold, [int]$WindowMinutes, [int]$BanHours, [st
 function Step-Guard {
     Write-Title '防爆破：关闭账户锁定 + 失败 IP 自动封禁'
 
+    $policy = Get-SecPolicy
+
     # --- 账户锁定：关闭。公网上保留锁定策略 = 任何人都能靠乱试密码把你的账户锁住 ---
-    Invoke-Native 'net.exe' @('accounts', '/lockoutthreshold:0') | Out-Null
-    Write-Ok '账户锁定阈值已设为 0：登录失败次数再多也不会锁定账户。'
+    if ($policy['LockoutBadCount'] -eq '0') { Write-Ok '账户锁定已是关闭状态，无需改动。' }
+    else {
+        Invoke-Native 'net.exe' @('accounts', '/lockoutthreshold:0') | Out-Null
+        Write-Ok ('账户锁定阈值已由 {0} 改为 0：登录失败次数再多也不会锁定账户。' -f $policy['LockoutBadCount'])
+    }
     Write-Info '取而代之的是下面的"按来源 IP 封禁"：只挡攻击者的 IP，不影响账户本身。'
 
     # --- 密码策略：关闭锁定后，强密码是第一道防线 ---
-    $minLength = Read-Int '密码最小长度（8~14）' 12 8 14
-    Invoke-Native 'net.exe' @('accounts', ('/minpwlen:{0}' -f $minLength)) | Out-Null
-    try {
-        Set-SecPolicyValues ([ordered]@{ PasswordComplexity = 1 })
-        Write-Ok ('密码策略：最小长度 {0}，启用复杂度要求（只对之后设置的密码生效）。' -f $minLength)
+    $currentLength = 0
+    [void][int]::TryParse([string]$policy['MinimumPasswordLength'], [ref]$currentLength)
+    $minLength = Read-Int '密码最小长度（8~14）' ([Math]::Max(12, [Math]::Min(14, $currentLength))) 8 14
+    if ($minLength -eq $currentLength) { Write-Ok ('密码最小长度已是 {0}，无需改动。' -f $minLength) }
+    else {
+        Invoke-Native 'net.exe' @('accounts', ('/minpwlen:{0}' -f $minLength)) | Out-Null
+        Write-Ok ('密码最小长度已设为 {0}（只对之后设置的密码生效）。' -f $minLength)
     }
-    catch { Write-Note ('最小长度已设置，但启用复杂度要求失败：{0}' -f $_.Exception.Message) }
-    Write-Note '请确认现有账户（尤其是管理员）已经在使用足够强的密码。'
+    if ($policy['PasswordComplexity'] -eq '1') { Write-Ok '密码复杂度要求已启用（Server 默认），无需改动。' }
+    else {
+        try {
+            Set-SecPolicyValues ([ordered]@{ PasswordComplexity = 1 })
+            Write-Ok '已启用密码复杂度要求。'
+        }
+        catch { Write-Note ('启用密码复杂度要求失败：{0}' -f $_.Exception.Message) }
+    }
+    Write-Note '请确认现有账户（尤其是 Administrator）已经在使用足够强的密码。'
 
-    if (Read-YesNo '关闭密码定期过期？（启用 NLA 后，密码一旦过期将无法通过 RDP 登录，也无法远程改密）' $true) {
+    if ($policy['MaximumPasswordAge'] -eq '-1') { Write-Ok '密码已是永不过期，无需改动。' }
+    elseif (Read-YesNo '关闭密码定期过期？（启用 NLA 后，密码一旦过期将无法通过 RDP 登录，也无法远程改密）' $true) {
         Invoke-Native 'net.exe' @('accounts', '/maxpwage:unlimited') | Out-Null
         Write-Ok '密码最长使用期限：无限制。'
     }
 
-    # --- 审核登录失败（事件 4625），用 GUID 指定子类别，不受显示语言影响 ---
-    Invoke-Native 'auditpol.exe' @('/set', '/subcategory:{0CCE9215-69AE-11D9-BED3-505054503030}', '/success:enable', '/failure:enable') | Out-Null
-    Write-Ok '已启用登录成功/失败审核。'
+    # --- 审核登录失败（事件 4625）：IP 封禁依赖它 ---
+    if ((Get-LogonAuditSetting) -band 2) { Write-Ok '登录失败审核已启用（Server 默认），无需改动。' }
+    else {
+        Invoke-Native 'auditpol.exe' @('/set', ('/subcategory:{0}' -f $LogonAuditGuid), '/failure:enable') | Out-Null
+        Write-Ok '已启用登录失败审核。'
+    }
 
     # --- 内置 Administrator 是被爆破最多的用户名 ---
     $mySid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
     $builtin = Get-LocalUser | Where-Object { $_.SID.Value -like 'S-1-5-21-*-500' }
     if ($builtin -and $builtin.Enabled) {
         if ($builtin.SID.Value -eq $mySid) {
-            Write-Note ('你正在使用内置管理员账户 "{0}"，它是被爆破最多的用户名。建议用菜单 5 新建一个管理员，改用新账户后再禁用它。' -f $builtin.Name)
+            Write-Note ('你正在使用内置管理员账户 "{0}"，它是被爆破最多的用户名。建议用菜单 6 新建一个管理员，改用新账户后再禁用它。' -f $builtin.Name)
         }
         elseif (Read-YesNo ('内置管理员账户 "{0}" 处于启用状态，是否禁用？' -f $builtin.Name) $true) {
             Disable-LocalUser -SID $builtin.SID
@@ -774,13 +932,13 @@ function Step-Guard {
     Install-Guard $threshold $window $banHours $whitelist
     Write-Ok ('已安装 IP 封禁守护（计划任务 "{0}"，每分钟扫描一次）。' -f $GuardTask)
     Write-Info ('规则：{0} 分钟内失败 {1} 次 → 封禁 {2} 小时。目录：{3}' -f $window, $threshold, $banHours, $GuardDir)
-    Write-Info '查看封禁列表 / 解封：菜单 7。若把自己封了，可从云控制台 (VNC) 登录后解封。'
+    Write-Info '查看封禁列表 / 解封：菜单 B。若把自己封了，可从 VPS 服务商的控制台 (VNC) 登录后解封。'
 }
 
 function Step-GuardManage {
     Write-Title '封禁列表 / 解封'
     if (-not (Test-Path $GuardScript)) {
-        Write-Note '尚未安装 IP 封禁守护，请先执行菜单 3。'
+        Write-Note '尚未安装 IP 封禁守护，请先执行菜单 4。'
         return
     }
     & $GuardScript -List
@@ -789,10 +947,10 @@ function Step-GuardManage {
 }
 
 # ---------------------------------------------------------------------------
-# 4) OpenSSH Server
+# OpenSSH Server
 # ---------------------------------------------------------------------------
 function Step-Ssh {
-    Write-Title 'OpenSSH Server：安装并修改端口'
+    Write-Title 'OpenSSH Server：启用并修改端口'
     $port = Read-Port 'SSH 端口' 10022 @((Get-RdpPort))
 
     if ($env:SSH_CONNECTION) {
@@ -800,17 +958,15 @@ function Step-Ssh {
         if (-not (Read-YesNo '继续？' $false)) { return }
     }
 
-    $capability = Get-WindowsCapability -Online -Name 'OpenSSH.Server*' | Select-Object -First 1
-    if (-not $capability) { throw '未找到 OpenSSH.Server 功能包。' }
-    if ($capability.State -ne 'Installed') {
+    if (Test-SshInstalled) { Write-Ok 'OpenSSH Server 已随系统安装（Server 2025 默认自带，但未启用）。' }
+    else {
+        $capability = Get-WindowsCapability -Online -Name 'OpenSSH.Server*' | Select-Object -First 1
+        if (-not $capability) { throw '未找到 OpenSSH Server 组件。' }
         Write-Info '正在安装 OpenSSH Server（需要联网访问 Windows Update，可能需要几分钟）...'
         try { Add-WindowsCapability -Online -Name $capability.Name | Out-Null }
-        catch {
-            throw ('安装失败：{0}。若本机无法访问 Windows Update，可改用 github.com/PowerShell/Win32-OpenSSH 的 MSI 安装包，安装后重新执行本步骤。' -f $_.Exception.Message)
-        }
+        catch { throw ('安装失败：{0}。请确认本机能访问 Windows Update 后重试。' -f $_.Exception.Message) }
         Write-Ok 'OpenSSH Server 安装完成。'
     }
-    else { Write-Ok 'OpenSSH Server 已安装。' }
 
     # 首次启动会生成 sshd_config 和主机密钥
     if (-not (Test-Path $SshdConfig)) {
@@ -893,11 +1049,14 @@ function Step-Ssh {
     }
 
     Write-Ok ('sshd 已运行并设为开机自启，端口 {0}，密码登录：{1}。' -f $port, $passwordAuth)
-    Write-Note ('请确认云厂商安全组 / 路由器端口映射已放行 TCP {0}。连接示例：ssh -p {0} 用户名@服务器IP' -f $port)
+    Write-Note ('请确认 VPS 服务商的安全组 / 防火墙已放行 TCP {0}。连接示例：ssh -p {0} 用户名@服务器IP' -f $port)
+    if (Get-LocalGroup -Name 'OpenSSH Users' -ErrorAction SilentlyContinue) {
+        Write-Info 'Server 2025 默认只允许 administrators 和 "OpenSSH Users" 组通过 SSH 登录；普通用户可在菜单 6 中加入该组。'
+    }
 }
 
 # ---------------------------------------------------------------------------
-# 5) 用户
+# 用户
 # ---------------------------------------------------------------------------
 function Read-NewPassword {
     while ($true) {
@@ -914,6 +1073,9 @@ function Read-NewPassword {
 function Step-Users {
     Write-Title '新增远程桌面用户'
     Write-Info '新用户会加入 "Remote Desktop Users" 组，密码设为永不过期（NLA 下密码过期将无法远程登录）。'
+    Write-Info '日常使用建议给每个人单独的标准用户账户，不要共用 Administrator。'
+    # Server 2025 自带的 sshd_config 只允许 administrators 和 "OpenSSH Users" 组登录
+    $sshGroup = Get-LocalGroup -Name 'OpenSSH Users' -ErrorAction SilentlyContinue
 
     while (Read-YesNo '新增一个用户？' $true) {
         $name = (Read-Host '  用户名').Trim()
@@ -927,6 +1089,10 @@ function Step-Users {
             if (-not (Read-YesNo ('  用户 "{0}" 已存在，仅为其授予远程桌面登录权限？' -f $name) $true)) { continue }
         }
         $makeAdmin = Read-YesNo '  授予管理员权限？' $false
+        $allowSsh = $false
+        if ($sshGroup -and -not $makeAdmin -and (Test-SshInstalled)) {
+            $allowSsh = Read-YesNo '  允许该用户通过 SSH 登录？（加入 OpenSSH Users 组）' $false
+        }
 
         try {
             if ($isNew) {
@@ -935,6 +1101,7 @@ function Step-Users {
             }
             $groups = @($SidUsers, $SidRdpUsers)
             if ($makeAdmin) { $groups += $SidAdmins }
+            if ($allowSsh) { $groups += $sshGroup.SID.Value }
             foreach ($groupSid in $groups) {
                 try { Add-LocalGroupMember -SID $groupSid -Member $name -ErrorAction Stop }
                 catch {
@@ -943,7 +1110,7 @@ function Step-Users {
                 }
             }
             $role = if ($makeAdmin) { '管理员' } else { '标准用户' }
-            Write-Ok ('用户 "{0}" 已就绪（{1}，可通过远程桌面和 SSH 登录）。' -f $name, $role)
+            Write-Ok ('用户 "{0}" 已就绪（{1}）。' -f $name, $role)
         }
         catch {
             Write-Fail ('处理用户 "{0}" 失败：{1}' -f $name, $_.Exception.Message)
@@ -952,32 +1119,153 @@ function Step-Users {
     }
 
     Write-Host ''
-    Write-Note '多个用户同时在线：'
-    Write-Host ('       {0}' -f (Get-MultiSessionSummary))
-    Write-Host '       脚本已在配置层面放开（菜单 2：取消连接数上限，每个用户各自一个会话）。'
-    Write-Host '       验证方法：用两个不同账户同时连接。若第二个用户登录时提示"要断开另一位用户"，'
-    Write-Host '       说明当前系统版本只授权单个交互式会话；本脚本不会修改 termsrv.dll 去改变这一点。'
+    Write-Info ('并发会话：{0}' -f (Get-RdsSummary))
+    Write-Info '需要 2 人以上同时在线时，请执行菜单 3 安装 RD 会话主机角色。'
 }
 
 # ---------------------------------------------------------------------------
-# 6) 服务器化调优
+# 内存与系统占用
 # ---------------------------------------------------------------------------
-function Step-Tweaks {
-    Write-Title '服务器化调优：电源 / 防火墙基线 / 更新重启时段'
+function Get-ServiceStartValue([string]$Name) {
+    return Get-RegValue ('{0}\{1}' -f $ServicesKey, $Name) 'Start'
+}
 
-    # --- 电源：永不睡眠/休眠，否则远程连不上 ---
-    if (Read-YesNo '电源：禁用睡眠、休眠和快速启动，使用高性能电源计划？' $true) {
-        # 先切换电源计划，再改超时：超时值是写在"当前计划"上的
-        Invoke-Native 'powercfg.exe' @('/setactive', 'SCHEME_MIN') -IgnoreExitCode | Out-Null
-        foreach ($setting in 'standby-timeout-ac', 'standby-timeout-dc', 'hibernate-timeout-ac', 'hibernate-timeout-dc', 'disk-timeout-ac') {
-            Invoke-Native 'powercfg.exe' @('/change', $setting, '0') -IgnoreExitCode | Out-Null
-        }
-        Invoke-Native 'powercfg.exe' @('/hibernate', 'off') -IgnoreExitCode | Out-Null
-        Write-Ok '已禁用睡眠/休眠/快速启动，并切换到高性能电源计划。'
+# Start=4 即禁用。按用户服务改的是模板，已登录用户的实例到其下次登录时才消失
+function Disable-ServiceByName([string]$Name) {
+    Set-Reg ('{0}\{1}' -f $ServicesKey, $Name) 'Start' 4
+    Get-Service -Name $Name, ('{0}_*' -f $Name) -ErrorAction SilentlyContinue |
+        Where-Object { $_.Status -eq 'Running' } |
+        Stop-Service -Force -ErrorAction SilentlyContinue
+}
+
+function Step-Memory {
+    Write-Title '内存与系统占用：分页文件 / 内存压缩 / 后台服务'
+
+    # --- 分页文件（相当于 Linux 的 swap）---
+    $drive = $env:SystemDrive
+    $ramMb = [int][Math]::Round((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory / 1MB)
+    $freeMb = [int][Math]::Floor((Get-CimInstance Win32_LogicalDisk -Filter ("DeviceID='{0}'" -f $drive)).FreeSpace / 1MB)
+    $paging = @(Get-RegValue $MemoryKey 'PagingFiles' | Where-Object { $_ })
+    $usage = Get-CimInstance Win32_PageFileUsage | Measure-Object -Property AllocatedBaseSize -Sum
+    $allocatedMb = [int]$usage.Sum
+    Write-Host ('  物理内存 {0} MB；系统盘 {1} 可用 {2} MB' -f $ramMb, $drive, $freeMb)
+    Write-Host ('  当前分页文件设置：{0}（已分配 {1} MB）' -f $(if ($paging.Count) { $paging -join '；' } else { '无' }), $allocatedMb)
+    Write-Host '  "?:\pagefile.sys" 表示由系统自动管理；小内存 VPS 上自动管理往往偏小，多人同时使用时容易耗尽可提交内存。'
+
+    # 现有分页文件会被新的取代，其占用的空间可以重新计入；系统盘至少保留 8 GB
+    $budgetMb = $freeMb + $allocatedMb - 8192
+    if ($budgetMb -lt 1024) {
+        Write-Note '系统盘剩余空间不足，跳过分页文件设置。'
+    }
+    elseif (Read-YesNo '设置固定范围的分页文件？' $true) {
+        $defaultMax = [Math]::Min($budgetMb, [Math]::Min(32768, [Math]::Max(4096, 2 * $ramMb)))
+        $defaultInitial = [Math]::Min($defaultMax, [Math]::Min(16384, [Math]::Max(2048, $ramMb)))
+        $initial = Read-Int '  初始大小 (MB)' $defaultInitial 256 $budgetMb
+        $maximum = Read-Int '  最大大小 (MB)' ([Math]::Max($initial, $defaultMax)) $initial $budgetMb
+        $entry = '{0}\pagefile.sys {1} {2}' -f $drive, $initial, $maximum
+        # 保留其他盘上已有的分页文件设置，只替换系统盘和"自动管理"条目
+        $others = @($paging | Where-Object { $_ -notmatch '^\?:' -and -not $_.StartsWith($drive, [StringComparison]::OrdinalIgnoreCase) })
+        Set-Reg $MemoryKey 'PagingFiles' ([string[]](@($entry) + $others)) 'MultiString'
+        $script:RebootNeeded = $true
+        Write-Ok ('分页文件已设为 {0}（初始 {1} MB，最大 {2} MB），重启后生效。' -f ('{0}\pagefile.sys' -f $drive), $initial, $maximum)
     }
 
-    # --- 防火墙基线 ---
-    if (Read-YesNo '防火墙：在所有网络配置文件上启用，并默认拒绝入站？' $true) {
+    # --- 内存压缩 ---
+    if (Get-Command Get-MMAgent -ErrorAction SilentlyContinue) {
+        if ((Get-MMAgent).MemoryCompression) { Write-Ok '内存压缩已启用，无需改动。' }
+        elseif (Read-YesNo '启用内存压缩？（Server 默认关闭；用少量 CPU 换内存，小内存多用户时收益明显）' $true) {
+            # 内存压缩由 SysMain 服务承载
+            Set-Service -Name SysMain -StartupType Automatic
+            Start-Service -Name SysMain -ErrorAction SilentlyContinue
+            Enable-MMAgent -MemoryCompression
+            $script:RebootNeeded = $true
+            Write-Ok '已启用内存压缩，重启后生效。'
+        }
+    }
+
+    # --- 后台服务 ---
+    $candidates = @($SlimServices | Where-Object {
+            $start = Get-ServiceStartValue $_.Name
+            $null -ne $start -and $start -ne 4
+        })
+    if ($candidates.Count -eq 0) { Write-Ok '可精简的后台服务均已禁用或不存在，无需改动。' }
+    else {
+        Write-Host '  以下服务对远程桌面服务器没有用处：'
+        foreach ($service in $candidates) { Write-Host ('    - {0,-24}{1}' -f $service.Name, $service.Desc) }
+        if (Read-YesNo '禁用以上服务？' $true) {
+            foreach ($service in $candidates) { Disable-ServiceByName $service.Name }
+            Write-Ok ('已禁用 {0} 个服务（按用户服务在用户下次登录后不再启动）。' -f $candidates.Count)
+        }
+    }
+
+    $spoolerStart = Get-ServiceStartValue 'Spooler'
+    if ($null -ne $spoolerStart -and $spoolerStart -ne 4) {
+        if (Read-YesNo '禁用打印后台处理程序 (Print Spooler)？（减少攻击面；但用户将无法打印，包括"打印到 PDF"和打印机重定向）' $false) {
+            Disable-ServiceByName 'Spooler'
+            Write-Ok '已禁用 Print Spooler。'
+        }
+    }
+
+    # --- 服务器管理器：默认每个管理员登录都会自动打开，单个实例就要占用上百 MB ---
+    if ((Get-RegValue $ServerManagerPolicyKey 'DoNotOpenAtLogon') -eq 1) { Write-Ok '服务器管理器已设为登录时不自动打开。' }
+    elseif (Read-YesNo '禁止服务器管理器在管理员登录时自动打开？' $true) {
+        Set-Reg $ServerManagerPolicyKey 'DoNotOpenAtLogon' 1
+        Write-Ok '服务器管理器不再随登录自动打开（仍可从开始菜单手动打开）。'
+    }
+
+    # --- Defender：保留实时防护，只限制扫描对 CPU 的占用 ---
+    $defender = Get-DefenderScanSettings
+    if ($null -ne $defender.ScanAvgCPULoadFactor) {
+        if ($defender.ScanAvgCPULoadFactor -le 20 -and $defender.EnableLowCpuPriority) { Write-Ok 'Defender 扫描的 CPU 占用已受限，无需改动。' }
+        elseif (Read-YesNo ('Defender：把扫描的 CPU 占用上限由 {0}% 降到 20%，并以低优先级运行？（不影响实时防护）' -f $defender.ScanAvgCPULoadFactor) $true) {
+            Set-MpPreference -ScanAvgCPULoadFactor 20 -EnableLowCpuPriority $true
+            Write-Ok '已限制 Defender 扫描的 CPU 占用。'
+        }
+    }
+}
+
+function Get-DefenderScanSettings {
+    $settings = [ordered]@{ ScanAvgCPULoadFactor = $null; EnableLowCpuPriority = $null }
+    try {
+        $preference = Get-MpPreference -ErrorAction Stop
+        $settings.ScanAvgCPULoadFactor = [int]$preference.ScanAvgCPULoadFactor
+        $settings.EnableLowCpuPriority = [bool]$preference.EnableLowCpuPriority
+    }
+    catch { }
+    return $settings
+}
+
+# ---------------------------------------------------------------------------
+# 浏览器
+# ---------------------------------------------------------------------------
+function Step-Browser {
+    Write-Title '浏览器：去广告与推荐、降低内存占用'
+    Write-Info '以组策略方式写入，对本机所有用户生效；浏览器重启后可在 edge://policy 查看。'
+
+    if (Read-YesNo 'Edge：关闭新标签页资讯、推广、购物助手、侧边栏、Rewards 和数据上报，并拦截侵扰性广告？' $true) {
+        Set-RegGroup 'Edge 广告与推荐' $EdgePolicyKey $EdgeUiPolicies
+    }
+    if (Read-YesNo 'Edge：禁用启动加速和后台常驻，标签页闲置 15 分钟后休眠？（多人同时使用时省内存）' $true) {
+        Set-RegGroup 'Edge 内存占用' $EdgePolicyKey $EdgeMemoryPolicies
+    }
+    if (Read-YesNo 'Edge：跟踪防护设为"严格"？（拦截更多广告跟踪器，个别网站的登录或视频可能异常）' $false) {
+        Set-RegGroup 'Edge 跟踪防护' $EdgePolicyKey $EdgeTrackingPolicies
+    }
+    if (Read-YesNo 'Chrome：写入同类策略？（未安装时不起作用，之后安装即生效）' $true) {
+        Set-RegGroup 'Chrome 策略' $ChromePolicyKey $ChromePolicies
+    }
+}
+
+# ---------------------------------------------------------------------------
+# 其他调优
+# ---------------------------------------------------------------------------
+function Step-Tweaks {
+    Write-Title '其他调优：防火墙基线 / 更新重启时段 / 电源计划'
+
+    # --- 防火墙基线（Server 默认即为全部启用、入站默认拒绝）---
+    $weak = @(Get-NetFirewallProfile | Where-Object { [string]$_.Enabled -ne 'True' -or [string]$_.DefaultInboundAction -eq 'Allow' })
+    if ($weak.Count -eq 0) { Write-Ok '防火墙已在所有配置文件上启用且默认拒绝入站（Server 默认），无需改动。' }
+    elseif (Read-YesNo ('防火墙在 {0} 配置文件上未启用或放开了入站，是否启用并默认拒绝入站？' -f (($weak | ForEach-Object { $_.Name }) -join '/')) $true) {
         # 开启前确保正在使用的远程端口已有放行规则，避免把自己挡在外面
         if ((Get-ItemProperty $TsKey).fDenyTSConnections -eq 0) {
             $rdpPort = Get-RdpPort
@@ -986,7 +1274,8 @@ function Step-Tweaks {
                 Set-FwAllowRule 'SrvSetup-RDP-UDP' ('Remote Desktop (UDP {0})' -f $rdpPort) 'UDP' $rdpPort @()
             }
         }
-        if ((Test-SshInstalled) -and -not (Get-NetFirewallRule -Name 'SrvSetup-SSH-TCP' -ErrorAction SilentlyContinue)) {
+        $sshd = Get-Service -Name sshd -ErrorAction SilentlyContinue
+        if ($sshd -and $sshd.Status -eq 'Running' -and -not (Get-NetFirewallRule -Name 'SrvSetup-SSH-TCP' -ErrorAction SilentlyContinue)) {
             $sshPort = Get-SshPort
             Set-FwAllowRule 'SrvSetup-SSH-TCP' ('OpenSSH Server (TCP {0})' -f $sshPort) 'TCP' $sshPort @()
         }
@@ -994,27 +1283,33 @@ function Step-Tweaks {
         Write-Ok '防火墙已在 域/专用/公用 配置文件上启用，默认拒绝入站。'
     }
 
-    if (Read-YesNo '防火墙：关闭"文件和打印机共享 (SMB 445)"与"网络发现"的入站规则？（公网强烈建议）' $true) {
-        foreach ($group in $FwFileSharing, $FwNetDiscovery) {
+    $shareRules = @(foreach ($group in $FwFileSharing, $FwNetDiscovery) {
             Get-NetFirewallRule -Group $group -ErrorAction SilentlyContinue |
-                Where-Object { $_.Direction -eq 'Inbound' } | Disable-NetFirewallRule
-        }
+                Where-Object { $_.Direction -eq 'Inbound' -and [string]$_.Enabled -eq 'True' }
+        })
+    if ($shareRules.Count -eq 0) { Write-Ok '"文件和打印机共享"与"网络发现"的入站规则均未启用，无需改动。' }
+    elseif (Read-YesNo ('防火墙：关闭"文件和打印机共享 (SMB 445)"与"网络发现"中已启用的 {0} 条入站规则？（公网强烈建议）' -f $shareRules.Count) $true) {
+        $shareRules | Disable-NetFirewallRule
         Write-Ok '已关闭文件共享与网络发现的入站规则。'
     }
 
-    if (Read-YesNo '防火墙：允许被 ping (ICMPv4 Echo)？便于监控和排障' $true) {
-        Get-NetFirewallRule -Name 'SrvSetup-ICMPv4-Echo' -ErrorAction SilentlyContinue | Remove-NetFirewallRule
+    if (Get-NetFirewallRule -Name 'SrvSetup-ICMPv4-Echo' -ErrorAction SilentlyContinue) { Write-Ok '已允许 ICMPv4 Echo (ping)。' }
+    elseif (Read-YesNo '防火墙：允许被 ping (ICMPv4 Echo)？便于监控和排障' $true) {
         New-NetFirewallRule -Name 'SrvSetup-ICMPv4-Echo' -DisplayName 'ICMPv4 Echo Request' -Group $FwGroup `
             -Direction Inbound -Action Allow -Profile Any -Protocol ICMPv4 -IcmpType 8 | Out-Null
         Write-Ok '已允许 ICMPv4 Echo。'
     }
 
-    # --- Windows 更新：保持自动安装补丁，但把自动重启限制在凌晨 ---
+    # --- Windows 更新：保持自动安装补丁，但把自动重启限制在凌晨，避免白天把所有人踢下线 ---
     if (Read-YesNo 'Windows 更新：设置使用时段 08:00~次日 02:00（更新只会在 02:00~08:00 自动重启）？' $true) {
-        Set-Reg $WuPolicyKey 'SetActiveHours' 1
-        Set-Reg $WuPolicyKey 'ActiveHoursStart' 8
-        Set-Reg $WuPolicyKey 'ActiveHoursEnd' 2
-        Write-Ok '已设置使用时段，补丁仍会自动安装。'
+        Set-RegGroup 'Windows 更新使用时段' $WuPolicyKey ([ordered]@{ SetActiveHours = 1; ActiveHoursStart = 8; ActiveHoursEnd = 2 })
+    }
+
+    # --- 电源计划 ---
+    if ((Get-PowerState).Scheme -eq $HighPerformanceScheme) { Write-Ok '已在使用高性能电源计划。' }
+    elseif (Read-YesNo '切换到高性能电源计划？（Server 默认为"平衡"；虚拟机上的实际收益取决于宿主机）' $true) {
+        Invoke-Native 'powercfg.exe' @('/setactive', $HighPerformanceScheme) | Out-Null
+        Write-Ok '已切换到高性能电源计划。'
     }
 }
 
@@ -1025,6 +1320,9 @@ function Show-Status {
     Write-Title '当前状态'
     $row = '  {0,-26}{1}'
 
+    $os = Get-CimInstance Win32_OperatingSystem
+    Write-Host ($row -f '系统', ('{0} (build {1})' -f $os.Caption, $os.BuildNumber))
+
     $rdpEnabled = ((Get-ItemProperty $TsKey).fDenyTSConnections -eq 0)
     $rdpPort = Get-RdpPort
     $rdp = Get-ItemProperty $RdpKey
@@ -1032,6 +1330,7 @@ function Show-Status {
     Write-Host ($row -f 'RDP 端口（配置）', $rdpPort)
     Write-Host ($row -f 'RDP 端口监听中', $(if (Test-Listening $rdpPort) { '是' } else { '否（服务未重启或未启用）' }))
     Write-Host ($row -f '网络级别身份验证 NLA', $(if ($rdp.UserAuthentication -eq 1) { '强制' } else { '未强制' }))
+    Write-Host ($row -f '并发会话', (Get-RdsSummary))
 
     try {
         $policy = Get-SecPolicy
@@ -1057,6 +1356,20 @@ function Show-Status {
     else { Write-Host ($row -f 'OpenSSH Server', '未安装') }
 
     try {
+        $ramMb = [int][Math]::Round((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory / 1MB)
+        $freeRamMb = [int][Math]::Round($os.FreePhysicalMemory / 1KB)
+        Write-Host ($row -f '物理内存', ('{0} MB，可用 {1} MB' -f $ramMb, $freeRamMb))
+        $paging = @(Get-RegValue $MemoryKey 'PagingFiles' | Where-Object { $_ })
+        Write-Host ($row -f '分页文件设置', $(if ($paging.Count) { $paging -join '；' } else { '无' }))
+        if (Get-Command Get-MMAgent -ErrorAction SilentlyContinue) {
+            Write-Host ($row -f '内存压缩', $(if ((Get-MMAgent).MemoryCompression) { '启用' } else { '未启用' }))
+        }
+        $edgeCount = @(Get-Item -Path $EdgePolicyKey -ErrorAction SilentlyContinue | ForEach-Object { $_.Property }).Count
+        Write-Host ($row -f 'Edge 策略', ('已设置 {0} 项' -f $edgeCount))
+    }
+    catch { }
+
+    try {
         $uiLanguage = if (Get-Command Get-SystemPreferredUILanguage -ErrorAction SilentlyContinue) { Get-SystemPreferredUILanguage } else { (Get-UICulture).Name }
         Write-Host ($row -f '系统显示语言', $uiLanguage)
         Write-Host ($row -f '系统区域', (Get-WinSystemLocale).Name)
@@ -1069,9 +1382,7 @@ function Show-Status {
     }
     catch { }
 
-    Write-Host ($row -f '多用户会话', (Get-MultiSessionSummary))
-
-    $firewall = @(Get-NetFirewallProfile | ForEach-Object { '{0}={1}' -f $_.Name, $(if ($_.Enabled) { '开' } else { '关' }) })
+    $firewall = @(Get-NetFirewallProfile | ForEach-Object { '{0}={1}' -f $_.Name, $(if ([string]$_.Enabled -eq 'True') { '开' } else { '关' }) })
     Write-Host ($row -f '防火墙', ($firewall -join '  '))
 }
 
@@ -1124,16 +1435,29 @@ function Get-AccountName([string]$Sid) {
 $RegGet = {
     param($src)
     $value = [ordered]@{}
-    foreach ($spec in $src.Specs) { $value[$spec.Name] = Get-RegValue $spec.Path $spec.Name }
+    foreach ($spec in $src.Specs) {
+        $label = if ($spec.Label) { $spec.Label } else { $spec.Name }
+        $value[$label] = Get-RegValue $spec.Path $spec.Name
+    }
     $value
 }
 $RegSet = {
     param($original, $src)
     foreach ($spec in $src.Specs) {
-        $value = $original.($spec.Name)
-        if ($null -eq $value) { Remove-ItemProperty -Path $spec.Path -Name $spec.Name -ErrorAction SilentlyContinue }
+        $label = if ($spec.Label) { $spec.Label } else { $spec.Name }
+        $value = $original.$label
+        if ($null -eq $value) {
+            # KeepIfMissing：原始值读不到时不删除（例如服务的 Start 值，删掉会损坏服务）
+            if (-not $spec.KeepIfMissing) { Remove-ItemProperty -Path $spec.Path -Name $spec.Name -ErrorAction SilentlyContinue }
+        }
+        elseif ($spec.Type -eq 'MultiString') { Set-Reg $spec.Path $spec.Name ([string[]]@($value)) 'MultiString' }
         else { Set-Reg $spec.Path $spec.Name $value $spec.Type }
     }
+}
+$PolicyShow = {
+    param($value, $src)
+    $all = @($value.PSObject.Properties)
+    '{0} 项策略中已设置 {1} 项' -f $all.Count, @($all | Where-Object { $null -ne $_.Value }).Count
 }
 
 $SecGet = {
@@ -1215,43 +1539,18 @@ function Test-LanguagePackInstalled([string]$Language) {
     catch { return $false }
 }
 
-$PowerTimeouts = @(
-    @{ Id = 'Standby'; Sub = 'SUB_SLEEP'; Setting = 'STANDBYIDLE' }
-    @{ Id = 'Hibernate'; Sub = 'SUB_SLEEP'; Setting = 'HIBERNATEIDLE' }
-    @{ Id = 'Disk'; Sub = 'SUB_DISK'; Setting = 'DISKIDLE' }
-)
-
 function Get-PowerState {
     $state = [ordered]@{ Scheme = $null }
     $out = Invoke-Native 'powercfg.exe' @('/getactivescheme') -IgnoreExitCode
     if ($out -match '[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}') { $state.Scheme = $Matches[0].ToLower() }
-    foreach ($t in $PowerTimeouts) {
-        # 输出末尾两个十六进制数依次是 交流 / 电池 的当前值（秒）
-        $query = Invoke-Native 'powercfg.exe' @('/query', 'SCHEME_CURRENT', $t.Sub, $t.Setting) -IgnoreExitCode
-        $numbers = @([regex]::Matches($query, '0x([0-9a-fA-F]{8})') | ForEach-Object { [Convert]::ToInt64($_.Groups[1].Value, 16) })
-        $state[$t.Id + 'AC'] = $null
-        $state[$t.Id + 'DC'] = $null
-        if ($numbers.Count -ge 2) {
-            $state[$t.Id + 'AC'] = $numbers[$numbers.Count - 2]
-            $state[$t.Id + 'DC'] = $numbers[$numbers.Count - 1]
-        }
-    }
-    $state.HibernateEnabled = ((Get-RegValue 'HKLM:\SYSTEM\CurrentControlSet\Control\Power' 'HibernateEnabled') -ne 0)
     return $state
 }
 
-function Restore-PowerState($Original) {
-    if ($Original.Scheme) {
-        foreach ($t in $PowerTimeouts) {
-            $ac = $Original.($t.Id + 'AC')
-            $dc = $Original.($t.Id + 'DC')
-            if ($null -ne $ac) { Invoke-Native 'powercfg.exe' @('/setacvalueindex', $Original.Scheme, $t.Sub, $t.Setting, [string]$ac) -IgnoreExitCode | Out-Null }
-            if ($null -ne $dc) { Invoke-Native 'powercfg.exe' @('/setdcvalueindex', $Original.Scheme, $t.Sub, $t.Setting, [string]$dc) -IgnoreExitCode | Out-Null }
-        }
-        Invoke-Native 'powercfg.exe' @('/setactive', $Original.Scheme) | Out-Null
-    }
-    $hibernate = if ($Original.HibernateEnabled) { 'on' } else { 'off' }
-    Invoke-Native 'powercfg.exe' @('/hibernate', $hibernate) -IgnoreExitCode | Out-Null
+function Get-TrackedGroupSids {
+    $sids = @($SidAdmins, $SidUsers, $SidRdpUsers)
+    $sshGroup = Get-LocalGroup -Name 'OpenSSH Users' -ErrorAction SilentlyContinue
+    if ($sshGroup) { $sids += $sshGroup.SID.Value }
+    return $sids
 }
 
 function Get-GroupMemberSids([string]$GroupSid) {
@@ -1378,7 +1677,7 @@ $UndoItems = @(
             $oldPort = Get-RdpPort
             $port = [int]$original.PortNumber
             Set-RdpPort $port @()
-            Write-Note ('请确认云安全组 / 端口映射已放行 TCP+UDP {0}。' -f $port)
+            Write-Note ('请确认 VPS 服务商的安全组 / 防火墙已放行 TCP+UDP {0}。' -f $port)
             Request-RdpRestart $oldPort $port
         }
     }
@@ -1392,12 +1691,11 @@ $UndoItems = @(
         Get = $RegGet; Set = $RegSet
     }
     [pscustomobject]@{
-        Id = 'rdp.session'; Name = 'RDP 会话策略 (单会话 / 保活 / 连接数上限 / 断开后注销)'
+        Id = 'rdp.session'; Name = 'RDP 会话策略 (保活 / 空闲断开 / 断开后注销，时间单位毫秒)'
         Specs = @(
-            @{ Path = $TsKey; Name = 'fSingleSessionPerUser'; Type = 'DWord' }
             @{ Path = $TsPolicyKey; Name = 'KeepAliveEnable'; Type = 'DWord' }
             @{ Path = $TsPolicyKey; Name = 'KeepAliveInterval'; Type = 'DWord' }
-            @{ Path = $TsPolicyKey; Name = 'MaxInstanceCount'; Type = 'DWord' }
+            @{ Path = $TsPolicyKey; Name = 'MaxIdleTime'; Type = 'DWord' }
             @{ Path = $TsPolicyKey; Name = 'MaxDisconnectionTime'; Type = 'DWord' }
         )
         Get = $RegGet; Set = $RegSet
@@ -1406,6 +1704,34 @@ $UndoItems = @(
         Id = 'fw.builtin.rdp'; Name = '防火墙：内置"远程桌面"规则组的启用状态'
         Group = $FwRdpBuiltin; RuleName = $null
         Get = $FwStateGet; Set = $FwStateSet; Show = $FwStateShow
+    }
+    [pscustomobject]@{
+        Id = 'rds.role'; Name = 'RD 会话主机 / RD 授权 角色'
+        Note = '卸载角色后需要重启'
+        Get = { param($src) Get-RdsFeatures }
+        Set = {
+            param($original, $src)
+            $now = Get-RdsFeatures
+            $remove = @()
+            if ($now.SessionHost -and -not $original.SessionHost) { $remove += 'RDS-RD-Server' }
+            if ($now.Licensing -and -not $original.Licensing) { $remove += 'RDS-Licensing' }
+            if ($remove.Count -eq 0) { Write-Note '首次运行时已安装的角色现已不存在，请用菜单 3 或服务器管理器重新安装。'; return $false }
+            Write-Info ('正在卸载：{0} ...' -f ($remove -join ', '))
+            Uninstall-WindowsFeature -Name $remove | Out-Null
+            $script:RebootNeeded = $true
+        }
+        Show = {
+            param($value, $src)
+            'RD 会话主机：{0}；RD 授权：{1}' -f $(if ($value.SessionHost) { '已安装' } else { '未安装' }), $(if ($value.Licensing) { '已安装' } else { '未安装' })
+        }
+    }
+    [pscustomobject]@{
+        Id = 'rds.licensing'; Name = 'RDS 授权模式与授权服务器 (2=按设备 4=按用户)'
+        Specs = @(
+            @{ Path = $TsPolicyKey; Name = 'LicensingMode'; Type = 'DWord' }
+            @{ Path = $TsPolicyKey; Name = 'LicenseServers'; Type = 'String' }
+        )
+        Get = $RegGet; Set = $RegSet
     }
 
     # ---- 账户与防爆破 ----
@@ -1477,7 +1803,7 @@ $UndoItems = @(
         Set = {
             param($original, $src)
             if (-not $original.Installed) { return (Uninstall-Ssh) }
-            if (-not (Test-SshInstalled)) { Write-Note '首次运行时已安装 OpenSSH Server，现在已不存在，请用菜单 4 重新安装。'; return $false }
+            if (-not (Test-SshInstalled)) { Write-Note '首次运行时已安装 OpenSSH Server，现在已不存在，请用菜单 5 重新启用。'; return $false }
             Set-Service -Name sshd -StartupType $original.StartType
             if ($original.Running) { Start-Service sshd } else { Stop-Service sshd -Force }
         }
@@ -1566,7 +1892,7 @@ $UndoItems = @(
         Get = {
             param($src)
             $value = [ordered]@{}
-            foreach ($group in $SidAdmins, $SidUsers, $SidRdpUsers) {
+            foreach ($group in @(Get-TrackedGroupSids)) {
                 $members = Get-GroupMemberSids $group
                 if ($members.Ok) { $value[$group] = $members.Sids } else { $value[$group] = $null }
             }
@@ -1576,7 +1902,7 @@ $UndoItems = @(
             param($original, $current, $src)
             $mySid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
             $knownUsers = @($script:Baseline.Items['users'].Sids)
-            foreach ($group in $SidAdmins, $SidUsers, $SidRdpUsers) {
+            foreach ($group in @(Get-TrackedGroupSids)) {
                 $before = $original.$group
                 $now = $current.$group
                 # 任一侧读取失败（为 null）时不做比较，避免把原有成员误判为新增
@@ -1596,11 +1922,80 @@ $UndoItems = @(
         }
     }
 
-    # ---- 调优 ----
+    # ---- 内存与系统占用 ----
     [pscustomobject]@{
-        Id = 'power'; Name = '电源 (电源计划 / 睡眠 / 休眠 / 硬盘超时，单位秒)'
+        Id = 'mem.pagefile'; Name = '分页文件设置'
+        Note = '重启后生效'
+        Specs = @(@{ Path = $MemoryKey; Name = 'PagingFiles'; Type = 'MultiString'; KeepIfMissing = $true })
+        Get = $RegGet
+        Set = { param($original, $src) & $RegSet $original $src; $script:RebootNeeded = $true }
+    }
+    [pscustomobject]@{
+        Id = 'mem.compression'; Name = '内存压缩与 SysMain 服务启动方式'
+        Note = '重启后生效'
+        Get = { param($src) [ordered]@{ MemoryCompression = [bool](Get-MMAgent).MemoryCompression; SysMainStart = Get-ServiceStartValue 'SysMain' } }
+        Set = {
+            param($original, $src)
+            if ($original.MemoryCompression) { Enable-MMAgent -MemoryCompression } else { Disable-MMAgent -MemoryCompression }
+            if ($null -ne $original.SysMainStart) { Set-Reg ('{0}\SysMain' -f $ServicesKey) 'Start' $original.SysMainStart }
+            $script:RebootNeeded = $true
+        }
+    }
+    [pscustomobject]@{
+        Id = 'svc.slim'; Name = '后台服务的启动方式 (2=自动 3=手动 4=禁用)'
+        Note = '重启后服务按原启动方式运行'
+        Specs = @(foreach ($serviceName in (@($SlimServices | ForEach-Object { $_.Name }) + 'Spooler')) {
+                @{ Path = ('{0}\{1}' -f $ServicesKey, $serviceName); Name = 'Start'; Label = $serviceName; Type = 'DWord'; KeepIfMissing = $true }
+            })
+        Get = $RegGet
+        Set = { param($original, $src) & $RegSet $original $src; $script:RebootNeeded = $true }
+    }
+    [pscustomobject]@{
+        Id = 'servermanager'; Name = '服务器管理器登录时自动打开的策略'
+        Specs = @(@{ Path = $ServerManagerPolicyKey; Name = 'DoNotOpenAtLogon'; Type = 'DWord' })
+        Get = $RegGet; Set = $RegSet
+    }
+    [pscustomobject]@{
+        Id = 'defender.scan'; Name = 'Defender 扫描的 CPU 占用上限与优先级'
+        Get = { param($src) Get-DefenderScanSettings }
+        Set = {
+            param($original, $src)
+            if ($null -eq $original.ScanAvgCPULoadFactor) { return $false }
+            Set-MpPreference -ScanAvgCPULoadFactor ([int]$original.ScanAvgCPULoadFactor) -EnableLowCpuPriority ([bool]$original.EnableLowCpuPriority)
+        }
+    }
+
+    # ---- 浏览器 ----
+    [pscustomobject]@{
+        Id = 'browser.edge.ui'; Name = 'Edge 策略：广告、推荐与数据上报'
+        Specs = @(New-PolicySpecs $EdgePolicyKey $EdgeUiPolicies)
+        Get = $RegGet; Set = $RegSet; Show = $PolicyShow
+    }
+    [pscustomobject]@{
+        Id = 'browser.edge.memory'; Name = 'Edge 策略：启动加速、后台常驻、标签页休眠'
+        Specs = @(New-PolicySpecs $EdgePolicyKey $EdgeMemoryPolicies)
+        Get = $RegGet; Set = $RegSet; Show = $PolicyShow
+    }
+    [pscustomobject]@{
+        Id = 'browser.edge.tracking'; Name = 'Edge 策略：跟踪防护级别'
+        Specs = @(New-PolicySpecs $EdgePolicyKey $EdgeTrackingPolicies)
+        Get = $RegGet; Set = $RegSet
+    }
+    [pscustomobject]@{
+        Id = 'browser.chrome'; Name = 'Chrome 策略：广告、推荐与后台常驻'
+        Specs = @(New-PolicySpecs $ChromePolicyKey $ChromePolicies)
+        Get = $RegGet; Set = $RegSet; Show = $PolicyShow
+    }
+
+    # ---- 其他调优 ----
+    [pscustomobject]@{
+        Id = 'power'; Name = '电源计划 (GUID)'
         Get = { param($src) Get-PowerState }
-        Set = { param($original, $src) Restore-PowerState $original }
+        Set = {
+            param($original, $src)
+            if (-not $original.Scheme) { return $false }
+            Invoke-Native 'powercfg.exe' @('/setactive', [string]$original.Scheme) | Out-Null
+        }
     }
     [pscustomobject]@{
         Id = 'fw.profiles'; Name = '防火墙：各配置文件的开关与默认动作'
@@ -1843,7 +2238,7 @@ function Get-UndoEntries {
                         Title = $item.Name
                         From = [string](& $show $current $item)
                         To = [string](& $show $original $item)
-                        Note = $null
+                        Note = $item.Note
                         Arg = $original
                         Run = $item.Set
                         Source = $item
@@ -1907,21 +2302,31 @@ function Step-Undo {
 function Show-Menu {
     Write-Host ''
     Write-Host '================================================================' -ForegroundColor Cyan
-    Write-Host '   Windows 11 LTSC → 公网远程桌面服务器 配置向导' -ForegroundColor Cyan
+    Write-Host '   Windows Server 2025 VPS：多人远程桌面 配置向导' -ForegroundColor Cyan
     Write-Host '================================================================' -ForegroundColor Cyan
     Write-Host '   1) 系统语言与区域 → 简体中文'
-    Write-Host '   2) 远程桌面：端口 / NLA / 防火墙'
-    Write-Host '   3) 防爆破：关闭账户锁定 + 失败 IP 自动封禁 + 密码策略'
-    Write-Host '   4) OpenSSH Server：安装并修改端口'
-    Write-Host '   5) 用户：新增远程桌面用户'
-    Write-Host '   6) 服务器化调优：电源 / 防火墙基线 / 更新重启时段'
-    Write-Host '   7) 封禁列表 / 解封 IP'
+    Write-Host '   2) 远程桌面：端口 / NLA / 防火墙 / 会话超时'
+    Write-Host '   3) 多用户会话：RD 会话主机与授权（超过 2 人同时在线时需要）'
+    Write-Host '   4) 防爆破：关闭账户锁定 + 失败 IP 自动封禁 + 密码策略'
+    Write-Host '   5) OpenSSH Server：启用并修改端口'
+    Write-Host '   6) 用户：新增远程桌面用户'
+    Write-Host '   7) 内存与系统占用：分页文件 / 内存压缩 / 后台服务'
+    Write-Host '   8) 浏览器：去广告与推荐、降低内存占用'
+    Write-Host '   9) 其他调优：防火墙基线 / 更新重启时段 / 电源计划'
+    Write-Host '   A) 依次执行 1 ~ 9'
+    Write-Host '   B) 封禁列表 / 解封 IP'
     Write-Host '   R) 撤回更改（与首次运行时记录的原始配置逐项比对，逐条恢复）'
-    Write-Host '   A) 依次执行 1 ~ 6'
     Write-Host '   S) 查看当前状态'
     Write-Host '   Q) 退出'
     if ($script:RdpRestartPending) { Write-Host '   * RDP 新端口尚未生效（等待重启服务或系统）' -ForegroundColor Yellow }
     if ($script:RebootNeeded) { Write-Host '   * 有更改需要重启系统后生效' -ForegroundColor Yellow }
+}
+
+# 本脚本针对 Windows Server 2025（build 26100 及以上）
+$os = Get-CimInstance Win32_OperatingSystem
+if ($os.ProductType -eq 1 -or [int]$os.BuildNumber -lt 26100) {
+    Write-Note ('本脚本针对 Windows Server 2025；当前系统是 {0} (build {1})，部分步骤可能不适用。' -f $os.Caption, $os.BuildNumber)
+    if (-not (Read-YesNo '仍要继续？' $false)) { exit }
 }
 
 # 必须先于任何改动：首次运行时记录原始配置
@@ -1954,20 +2359,26 @@ while ($running) {
     switch ((Read-Host '请选择').Trim().ToUpper()) {
         '1' { Invoke-Step '语言' { Step-Language } }
         '2' { Invoke-Step '远程桌面' { Step-Rdp } }
-        '3' { Invoke-Step '防爆破' { Step-Guard } }
-        '4' { Invoke-Step 'OpenSSH' { Step-Ssh } }
-        '5' { Invoke-Step '用户' { Step-Users } }
-        '6' { Invoke-Step '调优' { Step-Tweaks } }
-        '7' { Invoke-Step '封禁管理' { Step-GuardManage } }
+        '3' { Invoke-Step '多用户会话' { Step-MultiUser } }
+        '4' { Invoke-Step '防爆破' { Step-Guard } }
+        '5' { Invoke-Step 'OpenSSH' { Step-Ssh } }
+        '6' { Invoke-Step '用户' { Step-Users } }
+        '7' { Invoke-Step '内存与系统占用' { Step-Memory } }
+        '8' { Invoke-Step '浏览器' { Step-Browser } }
+        '9' { Invoke-Step '其他调优' { Step-Tweaks } }
         'A' {
             Invoke-Step '语言' { Step-Language }
             Invoke-Step '远程桌面' { Step-Rdp }
+            Invoke-Step '多用户会话' { Step-MultiUser }
             Invoke-Step '防爆破' { Step-Guard }
             Invoke-Step 'OpenSSH' { Step-Ssh }
             Invoke-Step '用户' { Step-Users }
-            Invoke-Step '调优' { Step-Tweaks }
+            Invoke-Step '内存与系统占用' { Step-Memory }
+            Invoke-Step '浏览器' { Step-Browser }
+            Invoke-Step '其他调优' { Step-Tweaks }
             Invoke-Step '状态' { Show-Status }
         }
+        'B' { Invoke-Step '封禁管理' { Step-GuardManage } }
         'S' { Invoke-Step '状态' { Show-Status } }
         'R' { Invoke-Step '撤回' { Step-Undo } }
         'Q' { $running = $false }
