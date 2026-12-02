@@ -210,6 +210,30 @@ function Set-FwAllowRule([string]$Name, [string]$DisplayName, [string]$Protocol,
     New-NetFirewallRule @params | Out-Null
 }
 
+# 读取 Windows 授权策略值（只读查询）；读取失败返回 $null
+function Get-LicensePolicy([string]$Name) {
+    try {
+        if (-not ('SrvSetup.Slc' -as [type])) {
+            Add-Type -Namespace SrvSetup -Name Slc -MemberDefinition '[DllImport("slc.dll", CharSet = CharSet.Unicode)] public static extern int SLGetWindowsInformationDWORD(string name, out int value);'
+        }
+        $value = 0
+        if ([SrvSetup.Slc]::SLGetWindowsInformationDWORD($Name, [ref]$value) -ne 0) { return $null }
+        return $value
+    }
+    catch { return $null }
+}
+
+# 与"多个用户能否同时在线"相关的系统信息：版本 ID + 远程桌面授权策略
+function Get-MultiSessionSummary {
+    $edition = (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion').EditionID
+    $text = 'EditionID={0}' -f $edition
+    $appServer = Get-LicensePolicy 'TerminalServices-RemoteConnectionManager-AllowAppServerMode'
+    if ($null -ne $appServer) { $text += '，授权策略 AllowAppServerMode={0}' -f $appServer }
+    $limit = (Get-ItemProperty -Path $TsPolicyKey -ErrorAction SilentlyContinue).MaxInstanceCount
+    $text += '，连接数上限={0}' -f $(if ($limit) { $limit } else { '系统默认' })
+    return $text
+}
+
 # 本地安全策略（用 secedit 读取，不依赖显示语言）
 function Get-SecPolicy {
     $tmp = Join-Path $env:TEMP ('secpol_{0}.inf' -f [guid]::NewGuid().ToString('N'))
@@ -385,6 +409,11 @@ function Step-Rdp {
     Set-Reg $TsKey 'fSingleSessionPerUser' 1
     Set-Reg $TsPolicyKey 'KeepAliveEnable' 1
     Set-Reg $TsPolicyKey 'KeepAliveInterval' 1
+    # 多用户：取消连接数上限，让不同用户的会话可以并存（能否真正同时在线取决于系统版本授权，见菜单 S）
+    Set-Reg $TsPolicyKey 'MaxInstanceCount' 999999
+    $keepHours = Read-Int '已断开的会话保留多少小时后自动注销以释放内存？（0 = 永不注销）' 0 0 168
+    if ($keepHours -gt 0) { Set-Reg $TsPolicyKey 'MaxDisconnectionTime' ($keepHours * 3600000) }
+    else { Remove-ItemProperty -Path $TsPolicyKey -Name 'MaxDisconnectionTime' -ErrorAction SilentlyContinue }
     Write-Ok ('已启用远程桌面，端口 {0}，强制 NLA + TLS。' -f $port)
 
     # 端口变更时，先为仍在监听的旧端口保留一条临时放行规则，直到新端口真正生效
@@ -918,11 +947,11 @@ function Step-Users {
     }
 
     Write-Host ''
-    Write-Note '关于"多个用户同时登录"：'
-    Write-Host '       Windows 11（含 Enterprise LTSC）是客户端系统，同一时刻只允许 1 个交互式桌面会话，'
-    Write-Host '       第二个用户登录时会提示挤掉前一个用户。这是系统授权层面的限制，本脚本不会修改'
-    Write-Host '       termsrv.dll 去绕过它。需要多人同时使用桌面，请改用 Windows Server + 远程桌面服务(RDS CAL)，'
-    Write-Host '       或 Azure 上的 Windows 11 Enterprise 多会话。多个用户同时通过 SSH 登录不受此限制。'
+    Write-Note '多个用户同时在线：'
+    Write-Host ('       {0}' -f (Get-MultiSessionSummary))
+    Write-Host '       脚本已在配置层面放开（菜单 2：取消连接数上限，每个用户各自一个会话）。'
+    Write-Host '       验证方法：用两个不同账户同时连接。若第二个用户登录时提示"要断开另一位用户"，'
+    Write-Host '       说明当前系统版本只授权单个交互式会话；本脚本不会修改 termsrv.dll 去改变这一点。'
 }
 
 # ---------------------------------------------------------------------------
@@ -1034,6 +1063,8 @@ function Show-Status {
         Write-Host ($row -f 'Remote Desktop Users', $(if ($members.Count) { $members -join ', ' } else { '（空，仅管理员可登录）' }))
     }
     catch { }
+
+    Write-Host ($row -f '多用户会话', (Get-MultiSessionSummary))
 
     $firewall = @(Get-NetFirewallProfile | ForEach-Object { '{0}={1}' -f $_.Name, $(if ($_.Enabled) { '开' } else { '关' }) })
     Write-Host ($row -f '防火墙', ($firewall -join '  '))

@@ -15,7 +15,7 @@ powershell -ExecutionPolicy Bypass -File .\Setup-RdpServer.ps1
 | 菜单 | 内容 |
 | --- | --- |
 | 1 | 安装中文语言包，系统/欢迎屏幕/新用户/已有用户的显示语言、区域格式、系统区域改为 zh-CN |
-| 2 | 启用 RDP，端口改为 13389，强制 NLA + TLS，防火墙放行（可限制来源 IP） |
+| 2 | 启用 RDP，端口改为 13389，强制 NLA + TLS，防火墙放行（可限制来源 IP），取消连接数上限 |
 | 3 | 关闭账户锁定，改为按来源 IP 自动封禁；密码长度/复杂度策略；登录审核 |
 | 4 | 安装 OpenSSH Server，端口改为 10022，可选公钥登录 |
 | 5 | 新增用户并加入 Remote Desktop Users |
@@ -28,6 +28,6 @@ powershell -ExecutionPolicy Bypass -File .\Setup-RdpServer.ps1
 - 语言包和 OpenSSH Server 需要本机能访问 Windows Update。
 - IP 封禁守护安装在 `C:\Program Files\ServerGuard`，由计划任务 `ServerGuard` 每分钟运行一次；
   阈值、窗口、封禁时长和白名单在同目录的 `config.json` 中。
-- Windows 11 是客户端系统，同一时刻只允许一个交互式桌面会话。脚本不会修改 `termsrv.dll`
-  绕过该限制；需要多人同时使用桌面请用 Windows Server + RDS。
+- 多用户同时在线：脚本会取消连接数上限、让每个用户各有一个会话，菜单 S 会显示系统版本
+  (EditionID) 和远程桌面授权策略。能否真正并发由系统版本的授权决定，脚本不会修改 `termsrv.dll`。
 - `Setup-RdpServer.ps1` 必须保持 UTF-8 with BOM 编码，否则 Windows PowerShell 5.1 会把中文读成乱码。
