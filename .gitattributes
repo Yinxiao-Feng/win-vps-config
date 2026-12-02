@@ -1,0 +1,2 @@
+# Keep PowerShell scripts byte-exact (UTF-8 with BOM + CRLF), required by Windows PowerShell 5.1
+*.ps1 -text
