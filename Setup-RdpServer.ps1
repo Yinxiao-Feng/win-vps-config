@@ -11,6 +11,7 @@
       4) 安装 OpenSSH Server 并改端口（默认 10022）
       5) 新增远程桌面用户
       6) 服务器化调优：电源、防火墙基线、更新重启时段
+      R) 撤回：首次运行时自动记录原始配置，之后可逐条恢复
 
 .NOTES
     运行方式（管理员）：
@@ -55,12 +56,19 @@ $GuardDir       = Join-Path $env:ProgramFiles 'ServerGuard'
 $GuardScript    = Join-Path $GuardDir 'guard.ps1'
 $GuardTask      = 'ServerGuard'
 $SshdConfig     = Join-Path $env:ProgramData 'ssh\sshd_config'
+$SshAdminKeys   = Join-Path $env:ProgramData 'ssh\administrators_authorized_keys'
+$WuPolicyKey    = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate'
+$LogonAuditGuid = '{0CCE9215-69AE-11D9-BED3-505054503030}'   # 审核子类别"登录"，用 GUID 指定不受显示语言影响
+$BackupDir      = Join-Path $env:ProgramFiles 'ServerSetup'  # 原始配置快照（普通用户不可写）
+$BaselineFile   = Join-Path $BackupDir 'baseline.json'
+$ProfileBackupDir = Join-Path $BackupDir 'profiles'
 $SidAdmins      = 'S-1-5-32-544'
 $SidUsers       = 'S-1-5-32-545'
 $SidRdpUsers    = 'S-1-5-32-555'
 
 $script:RebootNeeded      = $false
 $script:RdpRestartPending = $false
+$script:Baseline          = $null
 
 # ---------------------------------------------------------------------------
 # 通用辅助函数
@@ -138,6 +146,17 @@ function Read-AddressList([string]$Prompt) {
 function Set-Reg([string]$Path, [string]$Name, $Value, [string]$Type = 'DWord') {
     if (-not (Test-Path $Path)) { New-Item -Path $Path -Force | Out-Null }
     New-ItemProperty -Path $Path -Name $Name -Value $Value -PropertyType $Type -Force | Out-Null
+}
+
+function Get-RegValue([string]$Path, [string]$Name) {
+    $property = Get-ItemProperty -Path $Path -Name $Name -ErrorAction SilentlyContinue
+    if ($null -eq $property) { return $null }
+    return $property.$Name
+}
+
+# 临时文件放在 Windows\Temp：路径不含空格，传给 secedit / auditpol 更稳妥
+function New-TempFile([string]$Extension) {
+    return Join-Path (Join-Path $env:SystemRoot 'Temp') ('srvsetup_{0}.{1}' -f [guid]::NewGuid().ToString('N'), $Extension)
 }
 
 # 运行原生命令并检查退出码（PS 5.1 下 stderr 重定向在 Stop 模式会误报，这里局部放宽）
@@ -236,7 +255,7 @@ function Get-MultiSessionSummary {
 
 # 本地安全策略（用 secedit 读取，不依赖显示语言）
 function Get-SecPolicy {
-    $tmp = Join-Path $env:TEMP ('secpol_{0}.inf' -f [guid]::NewGuid().ToString('N'))
+    $tmp = New-TempFile 'inf'
     try {
         Invoke-Native 'secedit.exe' @('/export', '/cfg', $tmp, '/areas', 'SECURITYPOLICY', '/quiet') | Out-Null
         $table = @{}
@@ -248,16 +267,13 @@ function Get-SecPolicy {
     finally { Remove-Item $tmp -Force -ErrorAction SilentlyContinue }
 }
 
-function Enable-PasswordComplexity {
-    $id = [guid]::NewGuid().ToString('N')
-    $inf = Join-Path $env:TEMP ('secpol_{0}.inf' -f $id)
-    $db = Join-Path $env:TEMP ('secpol_{0}.sdb' -f $id)
+# 写入 [System Access] 下的若干安全策略值（只改给出的键）
+function Set-SecPolicyValues([System.Collections.IDictionary]$Values) {
+    $inf = New-TempFile 'inf'
+    $db = New-TempFile 'sdb'
     try {
-        $content = @(
-            '[Unicode]', 'Unicode=yes',
-            '[Version]', 'signature="$CHICAGO$"', 'Revision=1',
-            '[System Access]', 'PasswordComplexity = 1'
-        )
+        $content = @('[Unicode]', 'Unicode=yes', '[Version]', 'signature="$CHICAGO$"', 'Revision=1', '[System Access]')
+        foreach ($key in $Values.Keys) { $content += ('{0} = {1}' -f $key, $Values[$key]) }
         Set-Content -Path $inf -Value $content -Encoding Unicode
         Invoke-Native 'secedit.exe' @('/configure', '/db', $db, '/cfg', $inf, '/areas', 'SECURITYPOLICY', '/quiet') | Out-Null
     }
@@ -277,38 +293,19 @@ function Copy-LanguageToOtherProfiles {
     }
     foreach ($userProfile in $profiles) {
         $sid = $userProfile.SID
-        $name = try {
-            (New-Object Security.Principal.SecurityIdentifier $sid).Translate([Security.Principal.NTAccount]).Value
-        }
-        catch { $sid }
-
-        $root = 'HKU\{0}' -f $sid
-        $loadedHere = $false
-        if (-not (Test-Path ('Registry::HKEY_USERS\{0}' -f $sid))) {
-            # 用户未登录：临时挂载其 NTUSER.DAT
-            $hive = Join-Path $userProfile.LocalPath 'NTUSER.DAT'
-            if (-not (Test-Path -LiteralPath $hive)) { continue }
-            $root = 'HKU\SrvSetupTmp'
-            try { Invoke-Native 'reg.exe' @('load', $root, $hive) | Out-Null }
-            catch {
-                Write-Note ('{0}：无法加载注册表配置单元，已跳过。' -f $name)
-                continue
-            }
-            $loadedHere = $true
-        }
+        $name = Get-AccountName $sid
         try {
-            Invoke-Native 'reg.exe' @('copy', 'HKCU\Control Panel\International', "$root\Control Panel\International", '/s', '/f') | Out-Null
-            Invoke-Native 'reg.exe' @('copy', 'HKCU\Keyboard Layout\Preload', "$root\Keyboard Layout\Preload", '/s', '/f') -IgnoreExitCode | Out-Null
-            Invoke-Native 'reg.exe' @('add', "$root\Control Panel\Desktop", '/v', 'PreferredUILanguages', '/t', 'REG_MULTI_SZ', '/d', 'zh-CN', '/f') | Out-Null
+            Invoke-WithProfileHive $sid $userProfile.LocalPath {
+                param($root)
+                # 修改前先备份该用户的原始设置，供菜单 R 撤回
+                Backup-ProfileLanguage $sid $name $root
+                Invoke-Native 'reg.exe' @('copy', 'HKCU\Control Panel\International', "$root\Control Panel\International", '/s', '/f') | Out-Null
+                Invoke-Native 'reg.exe' @('copy', 'HKCU\Keyboard Layout\Preload', "$root\Keyboard Layout\Preload", '/s', '/f') -IgnoreExitCode | Out-Null
+                Invoke-Native 'reg.exe' @('add', "$root\Control Panel\Desktop", '/v', 'PreferredUILanguages', '/t', 'REG_MULTI_SZ', '/d', 'zh-CN', '/f') | Out-Null
+            }
             Write-Ok ('{0}：已同步（该用户下次登录生效）' -f $name)
         }
-        catch { Write-Note ('{0}：同步失败 - {1}' -f $name, $_.Exception.Message) }
-        finally {
-            if ($loadedHere) {
-                [gc]::Collect()
-                Invoke-Native 'reg.exe' @('unload', $root) -IgnoreExitCode | Out-Null
-            }
-        }
+        catch { Write-Note ('{0}：同步失败，已跳过 - {1}' -f $name, $_.Exception.Message) }
     }
 }
 
@@ -388,49 +385,23 @@ function Restart-RdpService {
     else { Write-Note ('暂未检测到 {0} 端口监听，请稍后用菜单 S 查看状态。' -f $port) }
 }
 
-function Step-Rdp {
-    Write-Title '远程桌面：端口 / NLA / 防火墙'
-    $exclude = @()
-    if (Test-SshInstalled) { $exclude += Get-SshPort }
+# 修改 RDP 端口并让防火墙跟上；旧端口在新端口真正生效前保持可用
+function Set-RdpPort([int]$Port, [string[]]$Allow) {
     $oldPort = Get-RdpPort
-    $port = Read-Port 'RDP 端口' 13389 $exclude
-
-    Write-Host '  可选：只允许指定来源 IP 连接 RDP（公网最有效的防护）。直接回车 = 不限制来源。'
-    $allow = @(Read-AddressList '  允许的来源 IP/CIDR（逗号分隔）')
-
-    # 启用远程桌面 + 端口
-    Set-Reg $TsKey 'fDenyTSConnections' 0
-    Set-Reg $RdpKey 'PortNumber' $port
-    # 强制网络级别身份验证 (NLA) + TLS + 高加密级别
-    Set-Reg $RdpKey 'UserAuthentication' 1
-    Set-Reg $RdpKey 'SecurityLayer' 2
-    Set-Reg $RdpKey 'MinEncryptionLevel' 3
-    # 每个用户只保留一个会话（断线重连回到原会话）；公网链路保活
-    Set-Reg $TsKey 'fSingleSessionPerUser' 1
-    Set-Reg $TsPolicyKey 'KeepAliveEnable' 1
-    Set-Reg $TsPolicyKey 'KeepAliveInterval' 1
-    # 多用户：取消连接数上限，让不同用户的会话可以并存（能否真正同时在线取决于系统版本授权，见菜单 S）
-    Set-Reg $TsPolicyKey 'MaxInstanceCount' 999999
-    $keepHours = Read-Int '已断开的会话保留多少小时后自动注销以释放内存？（0 = 永不注销）' 0 0 168
-    if ($keepHours -gt 0) { Set-Reg $TsPolicyKey 'MaxDisconnectionTime' ($keepHours * 3600000) }
-    else { Remove-ItemProperty -Path $TsPolicyKey -Name 'MaxDisconnectionTime' -ErrorAction SilentlyContinue }
-    Write-Ok ('已启用远程桌面，端口 {0}，强制 NLA + TLS。' -f $port)
-
-    # 端口变更时，先为仍在监听的旧端口保留一条临时放行规则，直到新端口真正生效
-    if ($port -ne $oldPort -and (Test-Listening $oldPort)) {
+    if ($Port -ne $oldPort -and (Test-Listening $oldPort)) {
         Set-FwAllowRule 'SrvSetup-RDP-Old-TCP' ('Remote Desktop (old TCP {0}, temporary)' -f $oldPort) 'TCP' $oldPort @()
         Set-FwAllowRule 'SrvSetup-RDP-Old-UDP' ('Remote Desktop (old UDP {0}, temporary)' -f $oldPort) 'UDP' $oldPort @()
     }
-    Set-FwAllowRule 'SrvSetup-RDP-TCP' ('Remote Desktop (TCP {0})' -f $port) 'TCP' $port $allow
-    Set-FwAllowRule 'SrvSetup-RDP-UDP' ('Remote Desktop (UDP {0})' -f $port) 'UDP' $port $allow
-    if ($allow.Count -gt 0) { Write-Ok ('防火墙：已放行 TCP/UDP {0}，仅限来源 {1}' -f $port, ($allow -join ', ')) }
-    else { Write-Ok ('防火墙：已放行 TCP/UDP {0}（任意来源）' -f $port) }
+    Set-Reg $RdpKey 'PortNumber' $Port
+    Set-FwAllowRule 'SrvSetup-RDP-TCP' ('Remote Desktop (TCP {0})' -f $Port) 'TCP' $Port $Allow
+    Set-FwAllowRule 'SrvSetup-RDP-UDP' ('Remote Desktop (UDP {0})' -f $Port) 'UDP' $Port $Allow
+}
 
-    Write-Note ('请确认云厂商安全组 / 路由器端口映射也已放行 TCP+UDP {0}，否则改端口后将无法连入。' -f $port)
-
-    if ($port -eq $oldPort -and (Test-Listening $port)) {
+# 端口变化后询问是否立即重启远程桌面服务
+function Request-RdpRestart([int]$OldPort, [int]$Port) {
+    if ($Port -eq $OldPort -and (Test-Listening $Port)) {
         Write-Ok '端口未变化，无需重启远程桌面服务。'
-        if ($port -ne 3389) {
+        if ($Port -ne 3389) {
             Get-NetFirewallRule -Group $FwRdpBuiltin -ErrorAction SilentlyContinue | Disable-NetFirewallRule
         }
         return
@@ -447,9 +418,43 @@ function Step-Rdp {
     }
 
     if ($restartNow) { Restart-RdpService }
-    else {
-        Write-Note ('新端口 {0} 将在重启系统后生效；在此之前仍使用原端口 {1}。' -f $port, $oldPort)
-    }
+    else { Write-Note ('新端口 {0} 将在重启系统后生效；在此之前仍使用原端口 {1}。' -f $Port, $OldPort) }
+}
+
+function Step-Rdp {
+    Write-Title '远程桌面：端口 / NLA / 防火墙'
+    $exclude = @()
+    if (Test-SshInstalled) { $exclude += Get-SshPort }
+    $oldPort = Get-RdpPort
+    $port = Read-Port 'RDP 端口' 13389 $exclude
+
+    Write-Host '  可选：只允许指定来源 IP 连接 RDP（公网最有效的防护）。直接回车 = 不限制来源。'
+    $allow = @(Read-AddressList '  允许的来源 IP/CIDR（逗号分隔）')
+
+    # 启用远程桌面 + 端口
+    Set-Reg $TsKey 'fDenyTSConnections' 0
+    # 强制网络级别身份验证 (NLA) + TLS + 高加密级别
+    Set-Reg $RdpKey 'UserAuthentication' 1
+    Set-Reg $RdpKey 'SecurityLayer' 2
+    Set-Reg $RdpKey 'MinEncryptionLevel' 3
+    # 每个用户只保留一个会话（断线重连回到原会话）；公网链路保活
+    Set-Reg $TsKey 'fSingleSessionPerUser' 1
+    Set-Reg $TsPolicyKey 'KeepAliveEnable' 1
+    Set-Reg $TsPolicyKey 'KeepAliveInterval' 1
+    # 多用户：取消连接数上限，让不同用户的会话可以并存（能否真正同时在线取决于系统版本授权，见菜单 S）
+    Set-Reg $TsPolicyKey 'MaxInstanceCount' 999999
+    $keepHours = Read-Int '已断开的会话保留多少小时后自动注销以释放内存？（0 = 永不注销）' 0 0 168
+    if ($keepHours -gt 0) { Set-Reg $TsPolicyKey 'MaxDisconnectionTime' ($keepHours * 3600000) }
+    else { Remove-ItemProperty -Path $TsPolicyKey -Name 'MaxDisconnectionTime' -ErrorAction SilentlyContinue }
+    Write-Ok ('已启用远程桌面，端口 {0}，强制 NLA + TLS。' -f $port)
+
+    Set-RdpPort $port $allow
+    if ($allow.Count -gt 0) { Write-Ok ('防火墙：已放行 TCP/UDP {0}，仅限来源 {1}' -f $port, ($allow -join ', ')) }
+    else { Write-Ok ('防火墙：已放行 TCP/UDP {0}（任意来源）' -f $port) }
+
+    Write-Note ('请确认云厂商安全组 / 路由器端口映射也已放行 TCP+UDP {0}，否则改端口后将无法连入。' -f $port)
+
+    Request-RdpRestart $oldPort $port
 }
 
 # ---------------------------------------------------------------------------
@@ -721,7 +726,7 @@ function Step-Guard {
     $minLength = Read-Int '密码最小长度（8~14）' 12 8 14
     Invoke-Native 'net.exe' @('accounts', ('/minpwlen:{0}' -f $minLength)) | Out-Null
     try {
-        Enable-PasswordComplexity
+        Set-SecPolicyValues ([ordered]@{ PasswordComplexity = 1 })
         Write-Ok ('密码策略：最小长度 {0}，启用复杂度要求（只对之后设置的密码生效）。' -f $minLength)
     }
     catch { Write-Note ('最小长度已设置，但启用复杂度要求失败：{0}' -f $_.Exception.Message) }
@@ -821,7 +826,7 @@ function Step-Ssh {
     $pubKey = (Read-Host '  公钥').Trim()
     if ($pubKey -ne '') {
         if ($pubKey -match '^(ssh-(rsa|ed25519|dss)|ecdsa-sha2-\S+|sk-\S+)\s+[A-Za-z0-9+/=]+(\s.*)?$') {
-            $keyFile = Join-Path $env:ProgramData 'ssh\administrators_authorized_keys'
+            $keyFile = $SshAdminKeys
             $existing = @()
             if (Test-Path $keyFile) { $existing = @(Get-Content $keyFile) }
             if ($existing -notcontains $pubKey) {
@@ -962,11 +967,12 @@ function Step-Tweaks {
 
     # --- 电源：永不睡眠/休眠，否则远程连不上 ---
     if (Read-YesNo '电源：禁用睡眠、休眠和快速启动，使用高性能电源计划？' $true) {
+        # 先切换电源计划，再改超时：超时值是写在"当前计划"上的
+        Invoke-Native 'powercfg.exe' @('/setactive', 'SCHEME_MIN') -IgnoreExitCode | Out-Null
         foreach ($setting in 'standby-timeout-ac', 'standby-timeout-dc', 'hibernate-timeout-ac', 'hibernate-timeout-dc', 'disk-timeout-ac') {
             Invoke-Native 'powercfg.exe' @('/change', $setting, '0') -IgnoreExitCode | Out-Null
         }
         Invoke-Native 'powercfg.exe' @('/hibernate', 'off') -IgnoreExitCode | Out-Null
-        Invoke-Native 'powercfg.exe' @('/setactive', 'SCHEME_MIN') -IgnoreExitCode | Out-Null
         Write-Ok '已禁用睡眠/休眠/快速启动，并切换到高性能电源计划。'
     }
 
@@ -1005,10 +1011,9 @@ function Step-Tweaks {
 
     # --- Windows 更新：保持自动安装补丁，但把自动重启限制在凌晨 ---
     if (Read-YesNo 'Windows 更新：设置使用时段 08:00~次日 02:00（更新只会在 02:00~08:00 自动重启）？' $true) {
-        $wuKey = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate'
-        Set-Reg $wuKey 'SetActiveHours' 1
-        Set-Reg $wuKey 'ActiveHoursStart' 8
-        Set-Reg $wuKey 'ActiveHoursEnd' 2
+        Set-Reg $WuPolicyKey 'SetActiveHours' 1
+        Set-Reg $WuPolicyKey 'ActiveHoursStart' 8
+        Set-Reg $WuPolicyKey 'ActiveHoursEnd' 2
         Write-Ok '已设置使用时段，补丁仍会自动安装。'
     }
 }
@@ -1071,6 +1076,832 @@ function Show-Status {
 }
 
 # ---------------------------------------------------------------------------
+# 原始配置快照与逐条撤回
+# ---------------------------------------------------------------------------
+# 首次运行时，把本脚本可能改动的每一项的当前值记录到 baseline.json（之后不再覆盖）。
+# 菜单 R 把"当前值"与"原始值"逐项比对，列出有差异的项目，可逐条恢复。
+#
+# 每个可撤回项是一个对象：
+#   Id / Name   标识与显示名
+#   Get         { param($src) }                      读取当前值，返回有序字典（可序列化为 JSON）
+#   Set         { param($original, $src) }           恢复为原始值；返回 $false 表示未执行
+#   Expand      { param($original, $current, $src) } 可选：展开为多条撤回条目（例如每个新增用户一条）
+#   Show        { param($value, $src) }              可选：把值格式化成一行文字
+
+# 排序必须与显示语言无关，否则切换语言后同一份数据的序列化结果会不同
+function Get-OrdinalSorted($Items) {
+    $list = [string[]]@($Items | Where-Object { $null -ne $_ })
+    [Array]::Sort($list, [StringComparer]::Ordinal)
+    return $list
+}
+
+function ConvertTo-Snapshot($Value) {
+    return ConvertFrom-Json -InputObject (ConvertTo-Json -InputObject $Value -Depth 8 -Compress)
+}
+
+function ConvertTo-CompactJson($Value) {
+    return ConvertTo-Json -InputObject $Value -Depth 8 -Compress
+}
+
+function Format-UndoValue($Value) {
+    if ($null -eq $Value) { return '（无）' }
+    $parts = foreach ($p in $Value.PSObject.Properties) {
+        $v = $p.Value
+        $text = if ($null -eq $v) { '未设置' } elseif ($v -is [array]) { '[' + ($v -join ', ') + ']' } else { [string]$v }
+        '{0}={1}' -f $p.Name, $text
+    }
+    $line = @($parts) -join '，'
+    if ($line.Length -gt 110) { $line = $line.Substring(0, 107) + '...' }
+    return $line
+}
+
+function Get-AccountName([string]$Sid) {
+    try { return (New-Object Security.Principal.SecurityIdentifier $Sid).Translate([Security.Principal.NTAccount]).Value }
+    catch { return $Sid }
+}
+
+# --- 各类设置的读取 / 恢复 -----------------------------------------------------
+$RegGet = {
+    param($src)
+    $value = [ordered]@{}
+    foreach ($spec in $src.Specs) { $value[$spec.Name] = Get-RegValue $spec.Path $spec.Name }
+    $value
+}
+$RegSet = {
+    param($original, $src)
+    foreach ($spec in $src.Specs) {
+        $value = $original.($spec.Name)
+        if ($null -eq $value) { Remove-ItemProperty -Path $spec.Path -Name $spec.Name -ErrorAction SilentlyContinue }
+        else { Set-Reg $spec.Path $spec.Name $value $spec.Type }
+    }
+}
+
+$SecGet = {
+    param($src)
+    $policy = Get-SecPolicy
+    $value = [ordered]@{}
+    foreach ($key in $src.PolicyKeys) { $value[$key] = $policy[$key] }
+    $value
+}
+$SecSet = {
+    param($original, $src)
+    $values = [ordered]@{}
+    foreach ($key in $src.PolicyKeys) {
+        $x = $original.$key
+        if ($null -ne $x -and [string]$x -ne '') { $values[$key] = [string]$x }
+    }
+    # 阈值为 0（不锁定）时，另外两项没有意义，也不能写入
+    if ($values.Contains('LockoutBadCount') -and $values['LockoutBadCount'] -eq '0') {
+        $values.Remove('ResetLockoutCount')
+        $values.Remove('LockoutDuration')
+    }
+    if ($values.Count -gt 0) { Set-SecPolicyValues $values }
+}
+
+# 内置防火墙规则的启用状态（按规则组或规则名）
+$FwStateGet = {
+    param($src)
+    $rules = if ($src.Group) { @(Get-NetFirewallRule -Group $src.Group -ErrorAction SilentlyContinue) }
+    else { @(Get-NetFirewallRule -Name $src.RuleName -ErrorAction SilentlyContinue) }
+    $byName = @{}
+    foreach ($rule in $rules) { $byName[$rule.Name] = [string]$rule.Enabled }
+    $value = [ordered]@{}
+    foreach ($name in @(Get-OrdinalSorted $byName.Keys)) { $value[$name] = $byName[$name] }
+    $value
+}
+$FwStateSet = {
+    param($original, $src)
+    foreach ($p in $original.PSObject.Properties) {
+        Set-NetFirewallRule -Name $p.Name -Enabled $p.Value -ErrorAction SilentlyContinue
+    }
+}
+$FwStateShow = {
+    param($value, $src)
+    $all = @($value.PSObject.Properties)
+    '{0} 条规则，其中 {1} 条启用' -f $all.Count, @($all | Where-Object { $_.Value -eq 'True' }).Count
+}
+
+function Get-TextFile([string]$Path) {
+    if (Test-Path -LiteralPath $Path) { return [IO.File]::ReadAllText($Path) }
+    return $null
+}
+
+function Get-LogonAuditSetting {
+    # auditpol /backup 的最后一列是数值（0 不审核 / 1 成功 / 2 失败 / 3 成功和失败），不受显示语言影响
+    $tmp = New-TempFile 'csv'
+    try {
+        Invoke-Native 'auditpol.exe' @('/backup', ('/file:{0}' -f $tmp)) | Out-Null
+        $line = Get-Content $tmp | Where-Object { $_.IndexOf($LogonAuditGuid, [StringComparison]::OrdinalIgnoreCase) -ge 0 } | Select-Object -First 1
+        if ($line) { return [int]($line.Split(',')[-1]) }
+        return 0
+    }
+    finally { Remove-Item $tmp -Force -ErrorAction SilentlyContinue }
+}
+
+function Get-UserUiLanguage {
+    $desktop = Get-ItemProperty -Path 'HKCU:\Control Panel\Desktop' -ErrorAction SilentlyContinue
+    foreach ($name in 'PreferredUILanguagesPending', 'PreferredUILanguages') {
+        $first = @($desktop.$name) | Where-Object { $_ } | Select-Object -First 1
+        if ($first) { return [string]$first }
+    }
+    return (Get-UICulture).Name
+}
+
+function Test-LanguagePackInstalled([string]$Language) {
+    try {
+        $entry = Get-InstalledLanguage | Where-Object { $_.LanguageId -eq $Language }
+        return [bool]($entry -and ([string]$entry.LanguagePacks) -match 'LpCab|LXP')
+    }
+    catch { return $false }
+}
+
+$PowerTimeouts = @(
+    @{ Id = 'Standby'; Sub = 'SUB_SLEEP'; Setting = 'STANDBYIDLE' }
+    @{ Id = 'Hibernate'; Sub = 'SUB_SLEEP'; Setting = 'HIBERNATEIDLE' }
+    @{ Id = 'Disk'; Sub = 'SUB_DISK'; Setting = 'DISKIDLE' }
+)
+
+function Get-PowerState {
+    $state = [ordered]@{ Scheme = $null }
+    $out = Invoke-Native 'powercfg.exe' @('/getactivescheme') -IgnoreExitCode
+    if ($out -match '[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}') { $state.Scheme = $Matches[0].ToLower() }
+    foreach ($t in $PowerTimeouts) {
+        # 输出末尾两个十六进制数依次是 交流 / 电池 的当前值（秒）
+        $query = Invoke-Native 'powercfg.exe' @('/query', 'SCHEME_CURRENT', $t.Sub, $t.Setting) -IgnoreExitCode
+        $numbers = @([regex]::Matches($query, '0x([0-9a-fA-F]{8})') | ForEach-Object { [Convert]::ToInt64($_.Groups[1].Value, 16) })
+        $state[$t.Id + 'AC'] = $null
+        $state[$t.Id + 'DC'] = $null
+        if ($numbers.Count -ge 2) {
+            $state[$t.Id + 'AC'] = $numbers[$numbers.Count - 2]
+            $state[$t.Id + 'DC'] = $numbers[$numbers.Count - 1]
+        }
+    }
+    $state.HibernateEnabled = ((Get-RegValue 'HKLM:\SYSTEM\CurrentControlSet\Control\Power' 'HibernateEnabled') -ne 0)
+    return $state
+}
+
+function Restore-PowerState($Original) {
+    if ($Original.Scheme) {
+        foreach ($t in $PowerTimeouts) {
+            $ac = $Original.($t.Id + 'AC')
+            $dc = $Original.($t.Id + 'DC')
+            if ($null -ne $ac) { Invoke-Native 'powercfg.exe' @('/setacvalueindex', $Original.Scheme, $t.Sub, $t.Setting, [string]$ac) -IgnoreExitCode | Out-Null }
+            if ($null -ne $dc) { Invoke-Native 'powercfg.exe' @('/setdcvalueindex', $Original.Scheme, $t.Sub, $t.Setting, [string]$dc) -IgnoreExitCode | Out-Null }
+        }
+        Invoke-Native 'powercfg.exe' @('/setactive', $Original.Scheme) | Out-Null
+    }
+    $hibernate = if ($Original.HibernateEnabled) { 'on' } else { 'off' }
+    Invoke-Native 'powercfg.exe' @('/hibernate', $hibernate) -IgnoreExitCode | Out-Null
+}
+
+function Get-GroupMemberSids([string]$GroupSid) {
+    try {
+        $sids = @(Get-LocalGroupMember -SID $GroupSid -ErrorAction Stop | ForEach-Object { $_.SID.Value })
+        return [pscustomobject]@{ Ok = $true; Sids = @(Get-OrdinalSorted $sids) }
+    }
+    catch { return [pscustomobject]@{ Ok = $false; Sids = @() } }
+}
+
+function Uninstall-Guard {
+    Unregister-ScheduledTask -TaskName $GuardTask -Confirm:$false -ErrorAction SilentlyContinue
+    Get-NetFirewallRule -Name 'ServerGuard-Block-*' -ErrorAction SilentlyContinue | Remove-NetFirewallRule
+    if (Test-Path $GuardDir) { Remove-Item -Path $GuardDir -Recurse -Force }
+    Write-Info '已删除计划任务、全部封禁规则和守护目录。'
+}
+
+function Uninstall-Ssh {
+    if ($env:SSH_CONNECTION -and -not (Read-YesNo '  你当前正通过 SSH 连接，卸载后连接会中断。继续？' $false)) { return $false }
+    $capability = Get-WindowsCapability -Online -Name 'OpenSSH.Server*' | Select-Object -First 1
+    if (-not $capability -or $capability.State -ne 'Installed') {
+        throw 'OpenSSH Server 不是通过 Windows 可选功能安装的，请手动卸载。'
+    }
+    Stop-Service sshd -Force -ErrorAction SilentlyContinue
+    Write-Info '正在卸载 OpenSSH Server...'
+    Remove-WindowsCapability -Online -Name $capability.Name | Out-Null
+    Get-NetFirewallRule -Name 'SrvSetup-SSH-TCP' -ErrorAction SilentlyContinue | Remove-NetFirewallRule
+    Write-Info ('配置文件和主机密钥保留在 {0}，可手动删除。' -f (Split-Path $SshdConfig))
+}
+
+# --- 其他用户的语言设置：修改前按用户备份注册表子树，撤回时原样写回 -------------
+function Invoke-WithProfileHive([string]$Sid, [string]$ProfilePath, [scriptblock]$Body) {
+    $root = 'HKU\{0}' -f $Sid
+    $loadedHere = $false
+    if (-not (Test-Path ('Registry::HKEY_USERS\{0}' -f $Sid))) {
+        # 用户未登录：临时挂载其 NTUSER.DAT
+        $hive = Join-Path $ProfilePath 'NTUSER.DAT'
+        if (-not (Test-Path -LiteralPath $hive)) { throw '找不到该用户的 NTUSER.DAT。' }
+        $root = 'HKU\SrvSetupTmp'
+        Invoke-Native 'reg.exe' @('load', $root, $hive) | Out-Null
+        $loadedHere = $true
+    }
+    try { & $Body $root }
+    finally {
+        if ($loadedHere) {
+            [gc]::Collect()
+            [gc]::WaitForPendingFinalizers()
+            Invoke-Native 'reg.exe' @('unload', $root) -IgnoreExitCode | Out-Null
+        }
+    }
+}
+
+$ProfileLanguageKeys = @(
+    @{ File = 'International.hiv'; SubKey = 'Control Panel\International' }
+    @{ File = 'Preload.hiv'; SubKey = 'Keyboard Layout\Preload' }
+)
+
+function Backup-ProfileLanguage([string]$Sid, [string]$AccountName, [string]$Root) {
+    $dir = Join-Path $ProfileBackupDir $Sid
+    $metaFile = Join-Path $dir 'meta.json'
+    if (Test-Path $metaFile) { return }          # 只保留第一次修改前的状态
+    New-Item -ItemType Directory -Path $dir -Force | Out-Null
+    foreach ($key in $ProfileLanguageKeys) {
+        Invoke-Native 'reg.exe' @('save', ('{0}\{1}' -f $Root, $key.SubKey), (Join-Path $dir $key.File), '/y') -IgnoreExitCode | Out-Null
+    }
+    $preferred = Get-RegValue ('Registry::HKEY_USERS\{0}\Control Panel\Desktop' -f $Root.Substring(4)) 'PreferredUILanguages'
+    $meta = [ordered]@{ Sid = $Sid; Account = $AccountName; HasPreferred = ($null -ne $preferred); Preferred = @($preferred | Where-Object { $_ }) }
+    Set-Content -Path $metaFile -Value (ConvertTo-Json -InputObject $meta) -Encoding UTF8
+}
+
+function Restore-ProfileLanguage([string]$Sid) {
+    $dir = Join-Path $ProfileBackupDir $Sid
+    $meta = Get-Content (Join-Path $dir 'meta.json') -Raw | ConvertFrom-Json
+    $userProfile = Get-CimInstance Win32_UserProfile | Where-Object { $_.SID -eq $Sid }
+    if (-not $userProfile) {
+        Remove-Item -Path $dir -Recurse -Force
+        Write-Note '该用户的配置文件已不存在，备份已清理。'
+        return $false
+    }
+    Invoke-WithProfileHive $Sid $userProfile.LocalPath {
+        param($root)
+        foreach ($key in $ProfileLanguageKeys) {
+            $file = Join-Path $dir $key.File
+            if (-not (Test-Path $file)) { continue }
+            $target = '{0}\{1}' -f $root, $key.SubKey
+            Invoke-Native 'reg.exe' @('load', 'HKLM\SrvSetupBak', $file) | Out-Null
+            try {
+                Invoke-Native 'reg.exe' @('delete', $target, '/f') -IgnoreExitCode | Out-Null
+                Invoke-Native 'reg.exe' @('copy', 'HKLM\SrvSetupBak', $target, '/s', '/f') | Out-Null
+            }
+            finally { Invoke-Native 'reg.exe' @('unload', 'HKLM\SrvSetupBak') -IgnoreExitCode | Out-Null }
+        }
+        $desktop = '{0}\Control Panel\Desktop' -f $root
+        if ($meta.HasPreferred -and @($meta.Preferred).Count -gt 0) {
+            Invoke-Native 'reg.exe' @('add', $desktop, '/v', 'PreferredUILanguages', '/t', 'REG_MULTI_SZ', '/d', (@($meta.Preferred) -join '\0'), '/f') | Out-Null
+        }
+        else {
+            Invoke-Native 'reg.exe' @('delete', $desktop, '/v', 'PreferredUILanguages', '/f') -IgnoreExitCode | Out-Null
+        }
+    }
+    Remove-Item -Path $dir -Recurse -Force
+}
+
+# --- 可撤回项清单（顺序即菜单 R 中的显示顺序）-----------------------------------
+$UndoItems = @(
+    # ---- 远程桌面 ----
+    [pscustomobject]@{
+        Id = 'rdp.enabled'; Name = '远程桌面开关 (fDenyTSConnections：0=启用 1=禁用)'
+        Specs = @(@{ Path = $TsKey; Name = 'fDenyTSConnections'; Type = 'DWord' })
+        Get = $RegGet
+        Set = {
+            param($original, $src)
+            if ($original.fDenyTSConnections -ne 0 -and (Test-InRdpSession)) {
+                if (-not (Read-YesNo '  原始状态是"禁用远程桌面"，恢复后当前 RDP 连接将无法重连。继续？' $false)) { return $false }
+            }
+            & $RegSet $original $src
+        }
+    }
+    [pscustomobject]@{
+        Id = 'rdp.port'; Name = 'RDP 端口'
+        Get = { param($src) [ordered]@{ PortNumber = Get-RdpPort } }
+        Set = {
+            param($original, $src)
+            $oldPort = Get-RdpPort
+            $port = [int]$original.PortNumber
+            Set-RdpPort $port @()
+            Write-Note ('请确认云安全组 / 端口映射已放行 TCP+UDP {0}。' -f $port)
+            Request-RdpRestart $oldPort $port
+        }
+    }
+    [pscustomobject]@{
+        Id = 'rdp.nla'; Name = 'RDP 安全层 (NLA / TLS / 加密级别)'
+        Specs = @(
+            @{ Path = $RdpKey; Name = 'UserAuthentication'; Type = 'DWord' }
+            @{ Path = $RdpKey; Name = 'SecurityLayer'; Type = 'DWord' }
+            @{ Path = $RdpKey; Name = 'MinEncryptionLevel'; Type = 'DWord' }
+        )
+        Get = $RegGet; Set = $RegSet
+    }
+    [pscustomobject]@{
+        Id = 'rdp.session'; Name = 'RDP 会话策略 (单会话 / 保活 / 连接数上限 / 断开后注销)'
+        Specs = @(
+            @{ Path = $TsKey; Name = 'fSingleSessionPerUser'; Type = 'DWord' }
+            @{ Path = $TsPolicyKey; Name = 'KeepAliveEnable'; Type = 'DWord' }
+            @{ Path = $TsPolicyKey; Name = 'KeepAliveInterval'; Type = 'DWord' }
+            @{ Path = $TsPolicyKey; Name = 'MaxInstanceCount'; Type = 'DWord' }
+            @{ Path = $TsPolicyKey; Name = 'MaxDisconnectionTime'; Type = 'DWord' }
+        )
+        Get = $RegGet; Set = $RegSet
+    }
+    [pscustomobject]@{
+        Id = 'fw.builtin.rdp'; Name = '防火墙：内置"远程桌面"规则组的启用状态'
+        Group = $FwRdpBuiltin; RuleName = $null
+        Get = $FwStateGet; Set = $FwStateSet; Show = $FwStateShow
+    }
+
+    # ---- 账户与防爆破 ----
+    [pscustomobject]@{
+        Id = 'sec.lockout'; Name = '账户锁定策略 (阈值 / 计数重置分钟 / 锁定分钟)'
+        PolicyKeys = @('LockoutBadCount', 'ResetLockoutCount', 'LockoutDuration')
+        Get = $SecGet; Set = $SecSet
+    }
+    [pscustomobject]@{
+        Id = 'sec.password'; Name = '密码策略 (最小长度 / 复杂度)'
+        PolicyKeys = @('MinimumPasswordLength', 'PasswordComplexity')
+        Get = $SecGet; Set = $SecSet
+    }
+    [pscustomobject]@{
+        Id = 'sec.maxage'; Name = '密码最长使用期限 (天，-1 = 永不过期)'
+        PolicyKeys = @('MaximumPasswordAge')
+        Get = $SecGet; Set = $SecSet
+    }
+    [pscustomobject]@{
+        Id = 'sec.audit'; Name = '登录审核策略'
+        Get = { param($src) [ordered]@{ Logon = Get-LogonAuditSetting } }
+        Set = {
+            param($original, $src)
+            $n = [int]$original.Logon
+            $success = if ($n -band 1) { 'enable' } else { 'disable' }
+            $failure = if ($n -band 2) { 'enable' } else { 'disable' }
+            Invoke-Native 'auditpol.exe' @('/set', ('/subcategory:{0}' -f $LogonAuditGuid), ('/success:{0}' -f $success), ('/failure:{0}' -f $failure)) | Out-Null
+            if (-not ($n -band 2) -and (Test-Path $GuardScript)) {
+                Write-Note 'IP 封禁守护依赖登录失败审核，关闭后它将检测不到 RDP 登录失败。'
+            }
+        }
+        Show = { param($value, $src) @('不审核', '仅成功', '仅失败', '成功和失败')[([int]$value.Logon) -band 3] }
+    }
+    [pscustomobject]@{
+        Id = 'sec.builtinadmin'; Name = '内置 Administrator 账户的启用状态'
+        Get = {
+            param($src)
+            $account = Get-LocalUser | Where-Object { $_.SID.Value -like 'S-1-5-21-*-500' } | Select-Object -First 1
+            [ordered]@{ Enabled = [bool]($account -and $account.Enabled) }
+        }
+        Set = {
+            param($original, $src)
+            $account = Get-LocalUser | Where-Object { $_.SID.Value -like 'S-1-5-21-*-500' } | Select-Object -First 1
+            if (-not $account) { return $false }
+            if ($original.Enabled) { Enable-LocalUser -SID $account.SID } else { Disable-LocalUser -SID $account.SID }
+        }
+        Show = { param($value, $src) if ($value.Enabled) { '启用' } else { '禁用' } }
+    }
+    [pscustomobject]@{
+        Id = 'guard.installed'; Name = 'IP 封禁守护 (计划任务 + 封禁规则)'
+        Get = { param($src) [ordered]@{ Installed = [bool]((Get-ScheduledTask -TaskName $GuardTask -ErrorAction SilentlyContinue) -or (Test-Path $GuardScript)) } }
+        Set = {
+            param($original, $src)
+            if ($original.Installed) { Write-Note '首次运行时守护已存在，不做处理。'; return $false }
+            Uninstall-Guard
+        }
+        Show = { param($value, $src) if ($value.Installed) { '已安装' } else { '未安装' } }
+    }
+
+    # ---- OpenSSH ----
+    [pscustomobject]@{
+        Id = 'ssh.installed'; Name = 'OpenSSH Server 安装状态与服务启动方式'
+        Get = {
+            param($src)
+            $service = Get-Service -Name sshd -ErrorAction SilentlyContinue
+            $startType = if ($service) { [string]$service.StartType } else { $null }
+            [ordered]@{ Installed = [bool]$service; StartType = $startType; Running = [bool]($service -and $service.Status -eq 'Running') }
+        }
+        Set = {
+            param($original, $src)
+            if (-not $original.Installed) { return (Uninstall-Ssh) }
+            if (-not (Test-SshInstalled)) { Write-Note '首次运行时已安装 OpenSSH Server，现在已不存在，请用菜单 4 重新安装。'; return $false }
+            Set-Service -Name sshd -StartupType $original.StartType
+            if ($original.Running) { Start-Service sshd } else { Stop-Service sshd -Force }
+        }
+    }
+    [pscustomobject]@{
+        Id = 'ssh.config'; Name = 'sshd_config (端口、密码登录等)'
+        Get = { param($src) [ordered]@{ Content = Get-TextFile $SshdConfig } }
+        Set = {
+            param($original, $src)
+            if ($null -eq $original.Content) {
+                Write-Note '首次运行时还没有 sshd_config（OpenSSH 尚未安装），请改为撤回"OpenSSH Server 安装状态"。'
+                return $false
+            }
+            [IO.File]::WriteAllText($SshdConfig, [string]$original.Content, (New-Object Text.UTF8Encoding $false))
+            $port = Get-SshPort
+            if (Get-NetFirewallRule -Name 'SrvSetup-SSH-TCP' -ErrorAction SilentlyContinue) {
+                Set-FwAllowRule 'SrvSetup-SSH-TCP' ('OpenSSH Server (TCP {0})' -f $port) 'TCP' $port @()
+            }
+            $service = Get-Service -Name sshd -ErrorAction SilentlyContinue
+            if ($service -and $service.Status -eq 'Running') { Restart-Service sshd -Force }
+            Write-Info ('sshd 现在使用端口 {0}。' -f $port)
+        }
+        Show = {
+            param($value, $src)
+            if ($null -eq $value.Content) { return '（文件不存在）' }
+            $port = '22'
+            $password = 'yes'
+            if ($value.Content -match '(?m)^\s*Port\s+(\d+)') { $port = $Matches[1] }
+            if ($value.Content -match '(?m)^\s*PasswordAuthentication\s+(\w+)') { $password = $Matches[1] }
+            'Port={0}，PasswordAuthentication={1}' -f $port, $password
+        }
+    }
+    [pscustomobject]@{
+        Id = 'ssh.adminkeys'; Name = '管理员 SSH 公钥文件 (administrators_authorized_keys)'
+        Get = { param($src) [ordered]@{ Content = Get-TextFile $SshAdminKeys } }
+        Set = {
+            param($original, $src)
+            if ($null -eq $original.Content) { Remove-Item -Path $SshAdminKeys -Force -ErrorAction SilentlyContinue; return }
+            [IO.File]::WriteAllText($SshAdminKeys, [string]$original.Content, (New-Object Text.UTF8Encoding $false))
+            Invoke-Native 'icacls.exe' @($SshAdminKeys, '/inheritance:r', '/grant', ('*{0}:F' -f $SidAdmins), '/grant', '*S-1-5-18:F') | Out-Null
+        }
+        Show = {
+            param($value, $src)
+            if ($null -eq $value.Content) { return '（文件不存在）' }
+            '{0} 个公钥' -f @($value.Content -split "`n" | Where-Object { $_.Trim() -and $_ -notmatch '^\s*#' }).Count
+        }
+    }
+    [pscustomobject]@{
+        Id = 'ssh.shell'; Name = 'SSH 默认 Shell'
+        Specs = @(@{ Path = 'HKLM:\SOFTWARE\OpenSSH'; Name = 'DefaultShell'; Type = 'String' })
+        Get = $RegGet; Set = $RegSet
+    }
+    [pscustomobject]@{
+        Id = 'fw.builtin.ssh'; Name = '防火墙：OpenSSH 自带的 22 端口规则的启用状态'
+        Group = $null; RuleName = 'OpenSSH-Server-In-TCP'
+        Get = $FwStateGet; Set = $FwStateSet; Show = $FwStateShow
+    }
+
+    # ---- 用户 ----
+    [pscustomobject]@{
+        Id = 'users'; Name = '本地用户'
+        Get = { param($src) [ordered]@{ Sids = @(Get-OrdinalSorted (Get-LocalUser | ForEach-Object { $_.SID.Value })) } }
+        Expand = {
+            param($original, $current, $src)
+            $known = @($original.Sids)
+            $mySid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+            foreach ($user in Get-LocalUser) {
+                $sid = $user.SID.Value
+                if ($known -contains $sid -or $sid -eq $mySid) { continue }
+                [pscustomobject]@{
+                    Title = '用户 "{0}"（首次运行后新增）' -f $user.Name
+                    From = '存在'; To = '不存在（删除该用户）'
+                    Note = '只删除账户，C:\Users 下的个人文件夹需手动清理'
+                    Arg = $sid
+                    Run = {
+                        param($arg)
+                        if (-not (Read-YesNo '  确认删除该用户？' $false)) { return $false }
+                        Remove-LocalUser -SID $arg
+                    }
+                }
+            }
+        }
+    }
+    [pscustomobject]@{
+        Id = 'groups'; Name = '本地组成员'
+        Get = {
+            param($src)
+            $value = [ordered]@{}
+            foreach ($group in $SidAdmins, $SidUsers, $SidRdpUsers) {
+                $members = Get-GroupMemberSids $group
+                if ($members.Ok) { $value[$group] = $members.Sids } else { $value[$group] = $null }
+            }
+            $value
+        }
+        Expand = {
+            param($original, $current, $src)
+            $mySid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+            $knownUsers = @($script:Baseline.Items['users'].Sids)
+            foreach ($group in $SidAdmins, $SidUsers, $SidRdpUsers) {
+                $before = $original.$group
+                $now = $current.$group
+                # 任一侧读取失败（为 null）时不做比较，避免把原有成员误判为新增
+                if ($null -eq $before -or $null -eq $now) { continue }
+                foreach ($member in @($now)) {
+                    if (@($before) -contains $member -or $member -eq $mySid) { continue }
+                    # 首次运行后新建的用户由"删除用户"条目处理
+                    if ($member -like 'S-1-5-21-*' -and $knownUsers -notcontains $member) { continue }
+                    [pscustomobject]@{
+                        Title = '组成员："{0}" 在 "{1}" 组中' -f (Get-AccountName $member), (Get-AccountName $group)
+                        From = '是成员'; To = '不是成员（移出该组）'
+                        Arg = [pscustomobject]@{ Group = $group; Member = $member }
+                        Run = { param($arg) Remove-LocalGroupMember -SID $arg.Group -Member $arg.Member }
+                    }
+                }
+            }
+        }
+    }
+
+    # ---- 调优 ----
+    [pscustomobject]@{
+        Id = 'power'; Name = '电源 (电源计划 / 睡眠 / 休眠 / 硬盘超时，单位秒)'
+        Get = { param($src) Get-PowerState }
+        Set = { param($original, $src) Restore-PowerState $original }
+    }
+    [pscustomobject]@{
+        Id = 'fw.profiles'; Name = '防火墙：各配置文件的开关与默认动作'
+        Get = {
+            param($src)
+            $value = [ordered]@{}
+            foreach ($name in 'Domain', 'Private', 'Public') {
+                $p = Get-NetFirewallProfile -Name $name
+                $value[$name] = [ordered]@{
+                    Enabled = [string]$p.Enabled; Inbound = [string]$p.DefaultInboundAction; Outbound = [string]$p.DefaultOutboundAction
+                }
+            }
+            $value
+        }
+        Set = {
+            param($original, $src)
+            foreach ($p in $original.PSObject.Properties) {
+                Set-NetFirewallProfile -Name $p.Name -Enabled $p.Value.Enabled `
+                    -DefaultInboundAction $p.Value.Inbound -DefaultOutboundAction $p.Value.Outbound
+            }
+        }
+        Show = {
+            param($value, $src)
+            @($value.PSObject.Properties | ForEach-Object {
+                    '{0}:{1} 入站={2}' -f $_.Name, $(if ($_.Value.Enabled -eq 'True') { '开' } else { '关' }), $_.Value.Inbound
+                }) -join '，'
+        }
+    }
+    [pscustomobject]@{
+        Id = 'fw.builtin.share'; Name = '防火墙：内置"文件和打印机共享"规则组的启用状态'
+        Group = $FwFileSharing; RuleName = $null
+        Get = $FwStateGet; Set = $FwStateSet; Show = $FwStateShow
+    }
+    [pscustomobject]@{
+        Id = 'fw.builtin.discovery'; Name = '防火墙：内置"网络发现"规则组的启用状态'
+        Group = $FwNetDiscovery; RuleName = $null
+        Get = $FwStateGet; Set = $FwStateSet; Show = $FwStateShow
+    }
+    [pscustomobject]@{
+        Id = 'wu.activehours'; Name = 'Windows 更新使用时段策略'
+        Specs = @(
+            @{ Path = $WuPolicyKey; Name = 'SetActiveHours'; Type = 'DWord' }
+            @{ Path = $WuPolicyKey; Name = 'ActiveHoursStart'; Type = 'DWord' }
+            @{ Path = $WuPolicyKey; Name = 'ActiveHoursEnd'; Type = 'DWord' }
+        )
+        Get = $RegGet; Set = $RegSet
+    }
+    [pscustomobject]@{
+        Id = 'fw.rules'; Name = '本脚本创建的防火墙规则'
+        Get = { param($src) [ordered]@{ Names = @(Get-OrdinalSorted (Get-NetFirewallRule -Name 'SrvSetup-*' -ErrorAction SilentlyContinue | ForEach-Object { $_.Name })) } }
+        Expand = {
+            param($original, $current, $src)
+            $known = @($original.Names)
+            foreach ($rule in @(Get-NetFirewallRule -Name 'SrvSetup-*' -ErrorAction SilentlyContinue)) {
+                if ($known -contains $rule.Name) { continue }
+                $entry = [pscustomobject]@{
+                    Title = '防火墙规则 "{0}"' -f $rule.DisplayName
+                    From = '存在'; To = '不存在（删除该规则）'; Note = $null
+                    Arg = $rule.Name
+                    Run = {
+                        param($arg)
+                        if ($arg -match 'RDP|SSH' -and -not (Read-YesNo '  删除后该端口将无法从外部访问（除非另有放行规则）。继续？' $false)) { return $false }
+                        Remove-NetFirewallRule -Name $arg
+                    }
+                }
+                if ($rule.Name -match 'RDP|SSH') { $entry.Note = '这是远程访问端口的放行规则；通常应先撤回对应的端口，再删除它' }
+                $entry
+            }
+        }
+    }
+
+    # ---- 语言 ----
+    [pscustomobject]@{
+        Id = 'lang.systemui'; Name = '系统首选显示语言'
+        Get = { param($src) [ordered]@{ Language = [string](Get-SystemPreferredUILanguage) } }
+        Set = { param($original, $src) Set-SystemPreferredUILanguage -Language $original.Language; $script:RebootNeeded = $true }
+    }
+    [pscustomobject]@{
+        Id = 'lang.user'; Name = '当前用户：显示语言 / 语言列表 / 区域格式 / 所在地'
+        Get = {
+            param($src)
+            [ordered]@{
+                UILanguage = Get-UserUiLanguage
+                Languages = @(Get-WinUserLanguageList | ForEach-Object { $_.LanguageTag })
+                Culture = [string](Get-RegValue 'HKCU:\Control Panel\International' 'LocaleName')
+                GeoId = [int](Get-WinHomeLocation).GeoId
+            }
+        }
+        Set = {
+            param($original, $src)
+            Set-WinUILanguageOverride -Language $original.UILanguage
+            $tags = @($original.Languages)
+            if ($tags.Count -gt 0) {
+                $list = New-WinUserLanguageList -Language $tags[0]
+                foreach ($tag in ($tags | Select-Object -Skip 1)) { $list.Add($tag) }
+                Set-WinUserLanguageList -LanguageList $list -Force -WarningAction SilentlyContinue
+            }
+            if ($original.Culture) { Set-Culture -CultureInfo $original.Culture }
+            Set-WinHomeLocation -GeoId ([int]$original.GeoId)
+            $script:RebootNeeded = $true
+            Write-Info '注销并重新登录后生效；输入法恢复为各语言的默认键盘。'
+        }
+    }
+    [pscustomobject]@{
+        Id = 'lang.syslocale'; Name = '系统区域 (非 Unicode 程序的语言，LCID)'
+        Get = { param($src) [ordered]@{ Lcid = [string](Get-RegValue 'HKLM:\SYSTEM\CurrentControlSet\Control\Nls\Language' 'Default') } }
+        Set = {
+            param($original, $src)
+            $culture = [Globalization.CultureInfo]::GetCultureInfo([Convert]::ToInt32([string]$original.Lcid, 16))
+            Set-WinSystemLocale -SystemLocale $culture.Name
+            $script:RebootNeeded = $true
+        }
+    }
+    [pscustomobject]@{
+        Id = 'lang.welcome'; Name = '欢迎屏幕与新用户默认的语言设置'
+        Get = {
+            param($src)
+            $default = 'Registry::HKEY_USERS\.DEFAULT\Control Panel'
+            $ui = $null
+            foreach ($name in 'PreferredUILanguagesPending', 'PreferredUILanguages') {
+                if (-not $ui) { $ui = @(Get-RegValue "$default\Desktop" $name) | Where-Object { $_ } | Select-Object -First 1 }
+            }
+            [ordered]@{ Locale = [string](Get-RegValue "$default\International" 'LocaleName'); UILanguage = [string]$ui }
+        }
+        Set = {
+            param($original, $src)
+            # 系统只提供"把当前用户的设置复制过去"这一种写入方式，所以要求当前用户已先恢复
+            $userItem = $UndoItems | Where-Object { $_.Id -eq 'lang.user' }
+            $userNow = ConvertTo-CompactJson (ConvertTo-Snapshot (& $userItem.Get $userItem))
+            if ($userNow -cne (ConvertTo-CompactJson $script:Baseline.Items['lang.user'])) {
+                Write-Note '请先撤回"当前用户：显示语言..."一项，本项会把当前用户的设置重新复制到欢迎屏幕和新用户默认配置。'
+                return $false
+            }
+            Copy-UserInternationalSettingsToSystem -WelcomeScreen $true -NewUser $true
+            $script:RebootNeeded = $true
+        }
+    }
+    [pscustomobject]@{
+        Id = 'lang.others'; Name = '其他用户的语言设置'
+        Expand = {
+            param($original, $current, $src)
+            if (-not (Test-Path $ProfileBackupDir)) { return }
+            foreach ($dir in Get-ChildItem -Path $ProfileBackupDir -Directory) {
+                $metaFile = Join-Path $dir.FullName 'meta.json'
+                if (-not (Test-Path $metaFile)) { continue }
+                $meta = Get-Content $metaFile -Raw | ConvertFrom-Json
+                [pscustomobject]@{
+                    Title = '用户 "{0}" 的语言设置' -f $meta.Account
+                    From = '已同步为简体中文'; To = '同步前的设置（来自修改前的注册表备份）'
+                    Note = '该用户下次登录后生效'
+                    Arg = $dir.Name
+                    Run = { param($arg) Restore-ProfileLanguage $arg }
+                }
+            }
+        }
+    }
+    [pscustomobject]@{
+        Id = 'lang.timezone'; Name = '时区'
+        Get = { param($src) [ordered]@{ Id = (Get-TimeZone).Id } }
+        Set = { param($original, $src) Set-TimeZone -Id $original.Id }
+    }
+    [pscustomobject]@{
+        Id = 'lang.pack'; Name = '中文语言包 (zh-CN)'
+        Get = { param($src) [ordered]@{ Installed = Test-LanguagePackInstalled 'zh-CN' } }
+        Set = {
+            param($original, $src)
+            if ($original.Installed) { Write-Note '首次运行时语言包已安装，不做处理。'; return $false }
+            Write-Info '正在卸载中文语言包（需要先撤回其余语言项并重启，否则可能因语言正在使用而失败）...'
+            Uninstall-Language -Language 'zh-CN' | Out-Null
+            $script:RebootNeeded = $true
+        }
+        Show = { param($value, $src) if ($value.Installed) { '已安装' } else { '未安装' } }
+    }
+)
+
+function Initialize-Baseline {
+    $isNew = -not (Test-Path $BaselineFile)
+    $data = [ordered]@{
+        Created = (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'); Computer = $env:COMPUTERNAME; Items = [ordered]@{}
+    }
+    if ($isNew) {
+        if (-not (Test-Path $BackupDir)) { New-Item -ItemType Directory -Path $BackupDir -Force | Out-Null }
+        Write-Info '首次运行：正在记录原始配置（约需十几秒）...'
+    }
+    else {
+        $saved = Get-Content $BaselineFile -Raw | ConvertFrom-Json
+        $data.Created = $saved.Created
+        $data.Computer = $saved.Computer
+        foreach ($p in $saved.Items.PSObject.Properties) { $data.Items[$p.Name] = $p.Value }
+    }
+
+    # 首次运行记录全部；之后只补录新版本脚本新增的项目，已有记录永不覆盖
+    $added = 0
+    foreach ($item in $UndoItems) {
+        if (-not $item.Get -or $data.Items.Contains($item.Id)) { continue }
+        try {
+            $data.Items[$item.Id] = ConvertTo-Snapshot (& $item.Get $item)
+            $added++
+        }
+        catch { Write-Note ('无法记录 "{0}" 的原始值，该项将不支持撤回：{1}' -f $item.Name, $_.Exception.Message) }
+    }
+    if ($added -gt 0) {
+        Set-Content -Path $BaselineFile -Value (ConvertTo-Json -InputObject $data -Depth 10) -Encoding UTF8
+    }
+    $script:Baseline = $data
+
+    if ($isNew) {
+        # 另存两份系统原生格式的完整导出，便于人工查阅或手工恢复
+        try {
+            Invoke-Native 'secedit.exe' @('/export', '/cfg', (Join-Path $BackupDir 'secpol-original.inf'), '/quiet') -IgnoreExitCode | Out-Null
+            Invoke-Native 'auditpol.exe' @('/backup', ('/file:{0}' -f (Join-Path $BackupDir 'auditpol-original.csv'))) -IgnoreExitCode | Out-Null
+        }
+        catch { }
+        Write-Ok ('原始配置已保存到 {0}（菜单 R 可逐条撤回）。' -f $BaselineFile)
+    }
+}
+
+function Get-UndoEntries {
+    $entries = New-Object System.Collections.Generic.List[object]
+    foreach ($item in $UndoItems) {
+        try {
+            $original = $null
+            $current = $null
+            if ($item.Get) {
+                if (-not $script:Baseline.Items.Contains($item.Id)) { continue }
+                $original = $script:Baseline.Items[$item.Id]
+                $current = ConvertTo-Snapshot (& $item.Get $item)
+            }
+            if ($item.Expand) {
+                foreach ($entry in @(& $item.Expand $original $current $item)) {
+                    if ($entry) {
+                        $entry | Add-Member -NotePropertyName Source -NotePropertyValue $item -Force
+                        $entries.Add($entry)
+                    }
+                }
+            }
+            elseif ((ConvertTo-CompactJson $current) -cne (ConvertTo-CompactJson $original)) {
+                $show = if ($item.Show) { $item.Show } else { { param($value, $src) Format-UndoValue $value } }
+                $entries.Add([pscustomobject]@{
+                        Title = $item.Name
+                        From = [string](& $show $current $item)
+                        To = [string](& $show $original $item)
+                        Note = $null
+                        Arg = $original
+                        Run = $item.Set
+                        Source = $item
+                    })
+            }
+        }
+        catch { Write-Note ('读取 "{0}" 失败，已跳过：{1}' -f $item.Name, $_.Exception.Message) }
+    }
+    return $entries.ToArray()
+}
+
+function Step-Undo {
+    if (-not $script:Baseline) {
+        Write-Note '没有可用的原始配置记录，无法撤回。'
+        return
+    }
+    while ($true) {
+        Write-Title ('撤回更改（原始配置记录于 {0}）' -f $script:Baseline.Created)
+        Write-Info ('原始配置文件：{0}' -f $BaselineFile)
+        Write-Info '正在比对当前配置与原始配置...'
+        $entries = @(Get-UndoEntries)
+        if ($entries.Count -eq 0) {
+            Write-Ok '当前配置与原始配置一致，没有可撤回的项目。'
+            return
+        }
+        Write-Host ''
+        for ($i = 0; $i -lt $entries.Count; $i++) {
+            $entry = $entries[$i]
+            Write-Host ('  {0,2}) {1}' -f ($i + 1), $entry.Title) -ForegroundColor White
+            Write-Host ('        当前：{0}' -f $entry.From) -ForegroundColor Gray
+            Write-Host ('        原始：{0}' -f $entry.To) -ForegroundColor Gray
+            if ($entry.Note) { Write-Host ('        注意：{0}' -f $entry.Note) -ForegroundColor Yellow }
+        }
+        Write-Host ''
+        $raw = (Read-Host '输入要撤回的编号（多个用逗号分隔；回车返回主菜单）').Trim()
+        if ($raw -eq '') { return }
+
+        $picked = @()
+        foreach ($token in ($raw -split '[,，;\s]+' | Where-Object { $_ })) {
+            $n = 0
+            if ([int]::TryParse($token, [ref]$n) -and $n -ge 1 -and $n -le $entries.Count) {
+                if ($picked -notcontains $n) { $picked += $n }
+            }
+            else { Write-Note ('已忽略无效编号：{0}' -f $token) }
+        }
+        foreach ($n in $picked) {
+            $entry = $entries[$n - 1]
+            Invoke-Step $entry.Title {
+                Write-Info ('正在撤回：{0}' -f $entry.Title)
+                $result = & $entry.Run $entry.Arg $entry.Source
+                if ($result -is [bool] -and -not $result) { Write-Note ('未撤回：{0}' -f $entry.Title) }
+                else { Write-Ok ('已撤回：{0}' -f $entry.Title) }
+            }
+        }
+    }
+}
+
+# ---------------------------------------------------------------------------
 # 主菜单
 # ---------------------------------------------------------------------------
 function Show-Menu {
@@ -1085,11 +1916,19 @@ function Show-Menu {
     Write-Host '   5) 用户：新增远程桌面用户'
     Write-Host '   6) 服务器化调优：电源 / 防火墙基线 / 更新重启时段'
     Write-Host '   7) 封禁列表 / 解封 IP'
+    Write-Host '   R) 撤回更改（与首次运行时记录的原始配置逐项比对，逐条恢复）'
     Write-Host '   A) 依次执行 1 ~ 6'
     Write-Host '   S) 查看当前状态'
     Write-Host '   Q) 退出'
     if ($script:RdpRestartPending) { Write-Host '   * RDP 新端口尚未生效（等待重启服务或系统）' -ForegroundColor Yellow }
     if ($script:RebootNeeded) { Write-Host '   * 有更改需要重启系统后生效' -ForegroundColor Yellow }
+}
+
+# 必须先于任何改动：首次运行时记录原始配置
+Invoke-Step '原始配置' { Initialize-Baseline }
+if (-not $script:Baseline) {
+    Write-Note '原始配置记录失败：本次运行所做的更改将无法通过菜单 R 撤回。'
+    if (-not (Read-YesNo '仍要继续？' $false)) { exit }
 }
 
 # 上次运行遗留的状态：旧端口已不再监听则清理临时规则；配置端口未监听则提示待生效
@@ -1130,6 +1969,7 @@ while ($running) {
             Invoke-Step '状态' { Show-Status }
         }
         'S' { Invoke-Step '状态' { Show-Status } }
+        'R' { Invoke-Step '撤回' { Step-Undo } }
         'Q' { $running = $false }
         default { Write-Note '无效的选项。' }
     }
