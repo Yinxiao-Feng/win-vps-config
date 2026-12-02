@@ -20,7 +20,7 @@ powershell -ExecutionPolicy Bypass -File .\Setup-RdpServer.ps1
 | 2 | 启用 RDP，端口改为 13389，NLA + TLS，防火墙放行（可限制来源 IP），空闲断开与断开后注销 |
 | 3 | 多用户会话：安装 RD 会话主机角色，配置 RDS 授权模式和授权服务器 |
 | 4 | 关闭账户锁定，改为按来源 IP 自动封禁；密码策略 |
-| 5 | 启用系统自带的 OpenSSH Server，端口改为 10022，可选公钥登录 |
+| 5 | 启用系统自带的 OpenSSH Server，端口改为 10022，可选限制来源 IP 与公钥登录 |
 | 6 | 新增用户并加入 Remote Desktop Users（可选加入 OpenSSH Users） |
 | 7 | 内存与系统占用：固定分页文件、内存压缩、禁用无用后台服务、服务器管理器不自启、限制 Defender 扫描 CPU |
 | 8 | 浏览器：Edge / Chrome 组策略，关闭广告、推荐、推广和后台常驻 |

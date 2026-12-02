@@ -23,24 +23,33 @@
     本文件必须保持 "UTF-8 with BOM" 编码，否则 Windows PowerShell 5.1 会把中文读成乱码。
 #>
 [CmdletBinding()]
-param()
+param(
+    [Parameter(DontShow)]
+    [switch]$NoAutoRun
+)
 
 # ---------------------------------------------------------------------------
 # 自提权；若在 PowerShell 7 中启动则切回 Windows PowerShell 5.1（LocalAccounts 等模块更稳定）
 # ---------------------------------------------------------------------------
-$identity = [Security.Principal.WindowsIdentity]::GetCurrent()
-$isAdmin = (New-Object Security.Principal.WindowsPrincipal $identity).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
-if (-not $isAdmin -or $PSVersionTable.PSEdition -eq 'Core') {
-    $psExe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
-    $argList = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ('"{0}"' -f $PSCommandPath))
-    try {
-        if ($isAdmin) { Start-Process -FilePath $psExe -ArgumentList $argList }
-        else { Start-Process -FilePath $psExe -ArgumentList $argList -Verb RunAs }
+if (-not $NoAutoRun) {
+    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    $isAdmin = (New-Object Security.Principal.WindowsPrincipal $identity).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+    if (-not $isAdmin -or $PSVersionTable.PSEdition -eq 'Core') {
+        if ([string]::IsNullOrWhiteSpace($PSCommandPath)) {
+            Write-Host '请在"以管理员身份运行"的 Windows PowerShell 5.1 中通过 -File 执行本脚本文件。' -ForegroundColor Red
+            exit 1
+        }
+        $psExe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+        $argList = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ('"{0}"' -f $PSCommandPath))
+        try {
+            if ($isAdmin) { Start-Process -FilePath $psExe -ArgumentList $argList }
+            else { Start-Process -FilePath $psExe -ArgumentList $argList -Verb RunAs }
+        }
+        catch {
+            Write-Host '需要管理员权限：请在"以管理员身份运行"的 Windows PowerShell 中执行本脚本。' -ForegroundColor Red
+        }
+        exit
     }
-    catch {
-        Write-Host '需要管理员权限：请在"以管理员身份运行"的 Windows PowerShell 中执行本脚本。' -ForegroundColor Red
-    }
-    exit
 }
 
 $ErrorActionPreference = 'Stop'
@@ -89,7 +98,6 @@ $EdgeUiPolicies = [ordered]@{
     NewTabPageBingChatEnabled                     = 0   # 新标签页不显示 Copilot 入口
     ShowRecommendationsEnabled                    = 0   # 关闭功能推荐与推广通知
     SpotlightExperiencesAndRecommendationsEnabled = 0   # 关闭"聚焦"推荐
-    PromotionalTabsEnabled                        = 0   # 不弹出整页推广标签
     MicrosoftEdgeInsiderPromotionEnabled          = 0   # 不推广预览版
     DefaultBrowserSettingEnabled                  = 0   # 不再提示设为默认浏览器
     EdgeShoppingAssistantEnabled                  = 0   # 关闭购物助手 / 优惠券
@@ -119,7 +127,6 @@ $EdgeTrackingPolicies = [ordered]@{
 # Chrome 的同类策略（未安装 Chrome 时不起作用，之后安装即生效）
 $ChromePolicies = [ordered]@{
     PromotionsEnabled                   = 0   # 不显示推广内容
-    PromotionalTabsEnabled              = 0
     DefaultBrowserSettingEnabled        = 0   # 不再提示设为默认浏览器
     NTPCardsVisible                     = 0   # 新标签页不显示推荐卡片
     ShoppingListEnabled                 = 0   # 关闭购物功能
@@ -156,10 +163,19 @@ function Write-Info([string]$Text) { Write-Host ('  [..] {0}' -f $Text) -Foregro
 function Write-Note([string]$Text) { Write-Host ('  [!!] {0}' -f $Text) -ForegroundColor Yellow }
 function Write-Fail([string]$Text) { Write-Host ('  [XX] {0}' -f $Text) -ForegroundColor Red }
 
+function Read-Line([string]$Prompt, [switch]$AllowEof) {
+    $raw = Read-Host $Prompt
+    if ($null -eq $raw) {
+        if ($AllowEof) { return $null }
+        throw (New-Object System.OperationCanceledException '输入已取消。')
+    }
+    return $raw.Trim()
+}
+
 function Read-YesNo([string]$Prompt, [bool]$Default = $true) {
     $hint = if ($Default) { 'Y/n' } else { 'y/N' }
     while ($true) {
-        $answer = (Read-Host ('{0} [{1}]' -f $Prompt, $hint)).Trim().ToLower()
+        $answer = (Read-Line ('{0} [{1}]' -f $Prompt, $hint)).ToLower()
         if ($answer -eq '') { return $Default }
         if ($answer -in @('y', 'yes')) { return $true }
         if ($answer -in @('n', 'no')) { return $false }
@@ -167,7 +183,7 @@ function Read-YesNo([string]$Prompt, [bool]$Default = $true) {
 }
 
 function Read-Default([string]$Prompt, [string]$Default) {
-    $answer = (Read-Host ('{0} [{1}]' -f $Prompt, $Default)).Trim()
+    $answer = Read-Line ('{0} [{1}]' -f $Prompt, $Default)
     if ($answer -eq '') { return $Default }
     return $answer
 }
@@ -193,26 +209,68 @@ function Read-Port([string]$Prompt, [int]$Default, [int[]]$Exclude = @()) {
 }
 
 function Test-AddressToken([string]$Token) {
-    $parts = $Token.Split('/')
+    if ([string]::IsNullOrWhiteSpace($Token) -or $Token.Contains('%')) { return $false }
+    $parts = $Token.Trim().Split('/')
     if ($parts.Count -gt 2 -or $parts[0] -notmatch '[.:]') { return $false }
     $ip = $null
     if (-not [Net.IPAddress]::TryParse($parts[0], [ref]$ip)) { return $false }
+    if ($ip.IsIPv4MappedToIPv6) { return $false }
+    if ($ip.AddressFamily -eq 'InterNetwork') {
+        # 拒绝 1.2.3 等不完整四段式以及 010.0.0.1 等八进制写法
+        if ($parts[0] -notmatch '^\d{1,3}(\.\d{1,3}){3}$' -or $ip.ToString() -ne $parts[0]) { return $false }
+    }
+    if ($ip.Equals([Net.IPAddress]::Any) -or $ip.Equals([Net.IPAddress]::IPv6Any)) { return $false }
     if ($parts.Count -eq 2) {
         $bits = 0
         $max = if ($ip.AddressFamily -eq 'InterNetworkV6') { 128 } else { 32 }
-        if (-not [int]::TryParse($parts[1], [ref]$bits) -or $bits -lt 0 -or $bits -gt $max) { return $false }
+        if (-not [int]::TryParse($parts[1], [ref]$bits) -or $bits -lt 1 -or $bits -gt $max) { return $false }
     }
     return $true
 }
 
-# 读取以逗号/空格分隔的 IP 或 CIDR 列表；留空返回空数组。调用处请用 @() 包裹。
-function Read-AddressList([string]$Prompt) {
+function Test-IpInCidr([Net.IPAddress]$Ip, [string]$Cidr) {
+    if ([string]::IsNullOrWhiteSpace($Cidr)) { return $false }
+    $parts = $Cidr.Trim().Split('/')
+    if ($parts.Count -gt 2) { return $false }
+    $net = $null
+    if (-not [Net.IPAddress]::TryParse($parts[0], [ref]$net)) { return $false }
+    if ($Ip.IsIPv4MappedToIPv6) { $Ip = $Ip.MapToIPv4() }
+    if ($net.IsIPv4MappedToIPv6) { $net = $net.MapToIPv4() }
+    if ($net.AddressFamily -ne $Ip.AddressFamily) { return $false }
+    if ($parts.Count -lt 2) { return $net.Equals($Ip) }
+    $bits = 0
+    $max = if ($net.AddressFamily -eq 'InterNetworkV6') { 128 } else { 32 }
+    if (-not [int]::TryParse($parts[1], [ref]$bits) -or $bits -lt 0 -or $bits -gt $max) { return $false }
+    $a = $Ip.GetAddressBytes()
+    $b = $net.GetAddressBytes()
+    for ($i = 0; $i -lt $a.Length; $i++) {
+        $take = [Math]::Min(8, [Math]::Max(0, $bits - 8 * $i))
+        if ($take -eq 0) { break }
+        $mask = (0xFF -shl (8 - $take)) -band 0xFF
+        if (($a[$i] -band $mask) -ne ($b[$i] -band $mask)) { return $false }
+    }
+    return $true
+}
+
+function Test-IpAllowed([string]$RawIp, [string[]]$AllowList) {
+    if (-not $AllowList -or $AllowList.Count -eq 0) { return $true }
+    $ip = $null
+    if (-not [Net.IPAddress]::TryParse($RawIp, [ref]$ip)) { return $true }
+    foreach ($entry in $AllowList) {
+        if (Test-IpInCidr $ip $entry) { return $true }
+    }
+    return $false
+}
+
+# 读取以逗号/空格分隔的 IP 或 CIDR 列表；支持保留现有列表（回车保留，输入 * 清空）。调用处请用 @() 包裹。
+function Read-AddressList([string]$Prompt, [string[]]$Current = @()) {
     while ($true) {
-        $raw = (Read-Host $Prompt).Trim()
-        if ($raw -eq '') { return @() }
-        $items = @($raw -split '[,;\s]+' | Where-Object { $_ })
+        $raw = Read-Line $Prompt
+        if ($raw -eq '') { return @($Current) }
+        if ($raw -eq '*') { return @() }
+        $items = @($raw -split '[,，;\s]+' | Where-Object { $_ })
         $bad = @($items | Where-Object { -not (Test-AddressToken $_) })
-        if ($bad.Count -eq 0) { return $items }
+        if ($bad.Count -eq 0) { return @($items | Select-Object -Unique) }
         Write-Note ('无法识别：{0}（示例：203.0.113.5, 198.51.100.0/24）' -f ($bad -join ', '))
     }
 }
@@ -225,7 +283,14 @@ function Set-Reg([string]$Path, [string]$Name, $Value, [string]$Type = 'DWord') 
 # 仅当现值与目标不同时才写入（Server 默认已满足的配置不重复写）；返回是否发生了改动
 function Set-RegIfNeeded([string]$Path, [string]$Name, $Value, [string]$Type = 'DWord') {
     $current = Get-RegValue $Path $Name
-    if ($null -ne $current -and [string]$current -eq [string]$Value) { return $false }
+    if ($null -ne $current) {
+        if ($Value -is [array] -or $current -is [array]) {
+            $a = @($current | ForEach-Object { [string]$_ })
+            $b = @($Value | ForEach-Object { [string]$_ })
+            if ($a.Count -eq $b.Count -and ($a -join "`0") -ceq ($b -join "`0")) { return $false }
+        }
+        elseif ([string]$current -ceq [string]$Value) { return $false }
+    }
     Set-Reg $Path $Name $Value $Type
     return $true
 }
@@ -266,6 +331,9 @@ function Invoke-Native([string]$Exe, [string[]]$Arguments, [switch]$IgnoreExitCo
 
 function Invoke-Step([string]$Name, [scriptblock]$Body) {
     try { & $Body }
+    catch [System.OperationCanceledException] {
+        Write-Info ('[{0}] 已取消输入，返回菜单。' -f $Name)
+    }
     catch {
         Write-Fail ('[{0}] 执行失败：{1}' -f $Name, $_.Exception.Message)
         if ($_.InvocationInfo) {
@@ -300,17 +368,54 @@ function Test-Listening([int]$Port) {
     return [bool](Get-NetTCPConnection -State Listen -LocalPort $Port -ErrorAction SilentlyContinue)
 }
 
-# 当前远程连接进来的客户端 IP（用于提示加入白名单）
+function ConvertTo-CanonicalIp([string]$Raw) {
+    if ([string]::IsNullOrWhiteSpace($Raw)) { return $null }
+    $ip = $null
+    if (-not [Net.IPAddress]::TryParse($Raw.Trim(), [ref]$ip)) { return $null }
+    if ($ip.IsIPv4MappedToIPv6) { $ip = $ip.MapToIPv4() }
+    if ([Net.IPAddress]::IsLoopback($ip) -or $ip.IsIPv6LinkLocal) { return $null }
+    if ($ip.Equals([Net.IPAddress]::Any) -or $ip.Equals([Net.IPAddress]::IPv6Any)) { return $null }
+    return $ip.ToString()
+}
+
+# 当前远程连接进来的客户端 IP（用于提示加入白名单或防误锁检查）
 function Get-CurrentClientIps {
-    $ips = @()
-    if ($env:SSH_CLIENT) { $ips += ($env:SSH_CLIENT -split '\s+')[0] }
+    $rawIps = @()
+    if ($env:SSH_CLIENT) { $rawIps += ($env:SSH_CLIENT -split '\s+')[0] }
     try {
-        $ports = @((Get-RdpPort), 3389) | Select-Object -Unique
-        $ips += @(Get-NetTCPConnection -State Established -LocalPort $ports -ErrorAction SilentlyContinue |
+        $ports = @((Get-RdpPort), 3389)
+        if (Test-SshInstalled) { $ports += (Get-SshPort) }
+        $ports = @($ports | Select-Object -Unique)
+        $rawIps += @(Get-NetTCPConnection -State Established -LocalPort $ports -ErrorAction SilentlyContinue |
                 ForEach-Object { $_.RemoteAddress })
     }
     catch { }
-    return @($ips | Where-Object { $_ -and $_ -notin @('127.0.0.1', '::1') } | Sort-Object -Unique)
+    return @($rawIps | ForEach-Object { ConvertTo-CanonicalIp $_ } | Where-Object { $_ } | Sort-Object -Unique)
+}
+
+function ConvertFrom-FwAddressToken([string]$Token) {
+    if ([string]::IsNullOrWhiteSpace($Token) -or $Token -in @('Any', '*')) { return $null }
+    $parts = $Token.Trim().Split('/')
+    if ($parts.Count -eq 2 -and $parts[1] -match '^\d+\.\d+\.\d+\.\d+$') {
+        $maskIp = $null
+        if ([Net.IPAddress]::TryParse($parts[1], [ref]$maskIp)) {
+            $bits = 0
+            foreach ($byte in $maskIp.GetAddressBytes()) {
+                for ($b = 7; $b -ge 0; $b--) {
+                    if ($byte -band (1 -shl $b)) { $bits++ }
+                }
+            }
+            return $(if ($bits -eq 32) { $parts[0] } else { '{0}/{1}' -f $parts[0], $bits })
+        }
+    }
+    return $Token.Trim()
+}
+
+function Get-RuleAllowedAddresses([string]$RuleName) {
+    $rule = Get-NetFirewallRule -Name $RuleName -ErrorAction SilentlyContinue
+    if (-not $rule) { return @() }
+    $raw = @(($rule | Get-NetFirewallAddressFilter).RemoteAddress)
+    return @($raw | ForEach-Object { ConvertFrom-FwAddressToken ([string]$_) } | Where-Object { $_ -and (Test-AddressToken $_) })
 }
 
 function Set-FwAllowRule([string]$Name, [string]$DisplayName, [string]$Protocol, [int]$Port, [string[]]$RemoteAddress) {
@@ -398,6 +503,7 @@ function Copy-LanguageToOtherProfiles {
                 Invoke-Native 'reg.exe' @('copy', 'HKCU\Control Panel\International', "$root\Control Panel\International", '/s', '/f') | Out-Null
                 Invoke-Native 'reg.exe' @('copy', 'HKCU\Keyboard Layout\Preload', "$root\Keyboard Layout\Preload", '/s', '/f') -IgnoreExitCode | Out-Null
                 Invoke-Native 'reg.exe' @('add', "$root\Control Panel\Desktop", '/v', 'PreferredUILanguages', '/t', 'REG_MULTI_SZ', '/d', 'zh-CN', '/f') | Out-Null
+                Invoke-Native 'reg.exe' @('delete', "$root\Control Panel\Desktop", '/v', 'PreferredUILanguagesPending', '/f') -IgnoreExitCode | Out-Null
             }
             Write-Ok ('{0}：已同步（该用户下次登录生效）' -f $name)
         }
@@ -466,6 +572,14 @@ function Step-Language {
 # ---------------------------------------------------------------------------
 # 远程桌面
 # ---------------------------------------------------------------------------
+# 当改用了非 3389 端口，或在 3389 上限制了允许来源 IP 时，必须禁用系统内置的 3389 全放开规则，否则来源限制会失效
+function Sync-BuiltinRdpFirewall([int]$Port) {
+    $restricted = @(Get-RuleAllowedAddresses 'SrvSetup-RDP-TCP').Count -gt 0
+    if ($Port -ne 3389 -or $restricted) {
+        Get-NetFirewallRule -Group $FwRdpBuiltin -ErrorAction SilentlyContinue | Disable-NetFirewallRule
+    }
+}
+
 function Restart-RdpService {
     $port = Get-RdpPort
     Write-Info '正在重启远程桌面服务 (TermService)...'
@@ -473,9 +587,7 @@ function Restart-RdpService {
     Start-Sleep -Seconds 3
     # 新端口生效后再撤掉旧端口的放行规则，避免操作过程中把自己挡在外面
     Get-NetFirewallRule -Name 'SrvSetup-RDP-Old-*' -ErrorAction SilentlyContinue | Remove-NetFirewallRule
-    if ($port -ne 3389) {
-        Get-NetFirewallRule -Group $FwRdpBuiltin -ErrorAction SilentlyContinue | Disable-NetFirewallRule
-    }
+    Sync-BuiltinRdpFirewall $port
     $script:RdpRestartPending = $false
     if (Test-Listening $port) { Write-Ok ('远程桌面已在 TCP {0} 上监听。' -f $port) }
     else { Write-Note ('暂未检测到 {0} 端口监听，请稍后用菜单 S 查看状态。' -f $port) }
@@ -484,11 +596,13 @@ function Restart-RdpService {
 # 修改 RDP 端口并让防火墙跟上；旧端口在新端口真正生效前保持可用
 function Set-RdpPort([int]$Port, [string[]]$Allow) {
     $oldPort = Get-RdpPort
+    $oldAllow = @(Get-RuleAllowedAddresses 'SrvSetup-RDP-TCP')
     if ($Port -ne $oldPort -and (Test-Listening $oldPort)) {
-        Set-FwAllowRule 'SrvSetup-RDP-Old-TCP' ('Remote Desktop (old TCP {0}, temporary)' -f $oldPort) 'TCP' $oldPort @()
-        Set-FwAllowRule 'SrvSetup-RDP-Old-UDP' ('Remote Desktop (old UDP {0}, temporary)' -f $oldPort) 'UDP' $oldPort @()
+        $tempAllow = if ($oldAllow.Count -gt 0 -and $Allow -and $Allow.Count -gt 0) { @($oldAllow + $Allow | Select-Object -Unique) } else { @() }
+        Set-FwAllowRule 'SrvSetup-RDP-Old-TCP' ('Remote Desktop (old TCP {0}, temporary)' -f $oldPort) 'TCP' $oldPort $tempAllow
+        Set-FwAllowRule 'SrvSetup-RDP-Old-UDP' ('Remote Desktop (old UDP {0}, temporary)' -f $oldPort) 'UDP' $oldPort $tempAllow
     }
-    Set-Reg $RdpKey 'PortNumber' $Port
+    Set-RegIfNeeded $RdpKey 'PortNumber' $Port | Out-Null
     Set-FwAllowRule 'SrvSetup-RDP-TCP' ('Remote Desktop (TCP {0})' -f $Port) 'TCP' $Port $Allow
     Set-FwAllowRule 'SrvSetup-RDP-UDP' ('Remote Desktop (UDP {0})' -f $Port) 'UDP' $Port $Allow
 }
@@ -497,9 +611,7 @@ function Set-RdpPort([int]$Port, [string[]]$Allow) {
 function Request-RdpRestart([int]$OldPort, [int]$Port) {
     if ($Port -eq $OldPort -and (Test-Listening $Port)) {
         Write-Ok '端口未变化，无需重启远程桌面服务。'
-        if ($Port -ne 3389) {
-            Get-NetFirewallRule -Group $FwRdpBuiltin -ErrorAction SilentlyContinue | Disable-NetFirewallRule
-        }
+        Sync-BuiltinRdpFirewall $Port
         return
     }
 
@@ -522,10 +634,26 @@ function Step-Rdp {
     $exclude = @()
     if (Test-SshInstalled) { $exclude += Get-SshPort }
     $oldPort = Get-RdpPort
-    $port = Read-Port 'RDP 端口' 13389 $exclude
+    $defaultPort = if ($oldPort -ne 3389) { $oldPort } else { 13389 }
+    $port = Read-Port 'RDP 端口' $defaultPort $exclude
 
-    Write-Host '  可选：只允许指定来源 IP 连接 RDP（公网最有效的防护）。直接回车 = 不限制来源。'
-    $allow = @(Read-AddressList '  允许的来源 IP/CIDR（逗号分隔）')
+    $existingAllow = @(Get-RuleAllowedAddresses 'SrvSetup-RDP-TCP')
+    if ($existingAllow.Count -gt 0) {
+        Write-Host ('  当前仅允许以下来源 IP 连接 RDP：{0}' -f ($existingAllow -join ', '))
+        $allow = @(Read-AddressList '  允许的来源 IP/CIDR（逗号分隔；回车保留当前设置，输入 * 改为不限制来源）' $existingAllow)
+    }
+    else {
+        Write-Host '  可选：只允许指定来源 IP 连接 RDP（公网最有效的防护）。直接回车 = 不限制来源。'
+        $allow = @(Read-AddressList '  允许的来源 IP/CIDR（逗号分隔）')
+    }
+
+    if ($allow.Count -gt 0 -and (Test-InRdpSession)) {
+        $blockedSelf = @(Get-CurrentClientIps | Where-Object { -not (Test-IpAllowed $_ $allow) })
+        if ($blockedSelf.Count -gt 0) {
+            Write-Note ('警告：检测到当前远程连接来源 IP ({0}) 不在允许列表中，应用后当前连接可能立即中断且无法重连！' -f ($blockedSelf -join ', '))
+            if (-not (Read-YesNo '  仍要应用该来源限制？' $false)) { return }
+        }
+    }
 
     if (Set-RegIfNeeded $TsKey 'fDenyTSConnections' 0) { Write-Ok '已启用远程桌面。' }
     else { Write-Ok '远程桌面已处于启用状态。' }
@@ -535,11 +663,16 @@ function Step-Rdp {
 
     # 会话超时：多人共用时，闲置和断开的会话是内存的最大占用者
     Write-Host '  会话超时（多人共用时用来回收闲置会话占用的内存；注销会结束该用户仍在运行的程序）：'
-    $idleMinutes = Read-Int '  会话空闲多少分钟后自动断开？（0 = 不限制，建议 60~240）' 0 0 1440
-    $keepHours = Read-Int '  已断开的会话保留多少小时后自动注销？（0 = 永不注销，建议 24~72）' 0 0 168
-    if ($idleMinutes -gt 0) { Set-Reg $TsPolicyKey 'MaxIdleTime' ($idleMinutes * 60000) }
+    $curIdleRaw = Get-RegValue $TsPolicyKey 'MaxIdleTime'
+    $defaultIdle = if ($null -ne $curIdleRaw -and [long]$curIdleRaw -gt 0) { [Math]::Min(1440, [Math]::Max(1, [int][Math]::Round([double]$curIdleRaw / 60000))) } else { 0 }
+    $curDiscRaw = Get-RegValue $TsPolicyKey 'MaxDisconnectionTime'
+    $defaultKeep = if ($null -ne $curDiscRaw -and [long]$curDiscRaw -gt 0) { [Math]::Min(168, [Math]::Max(1, [int][Math]::Round([double]$curDiscRaw / 3600000))) } else { 0 }
+
+    $idleMinutes = Read-Int '  会话空闲多少分钟后自动断开？（0 = 不限制，建议 60~240）' $defaultIdle 0 1440
+    $keepHours = Read-Int '  已断开的会话保留多少小时后自动注销？（0 = 永不注销，建议 24~72）' $defaultKeep 0 168
+    if ($idleMinutes -gt 0) { Set-RegIfNeeded $TsPolicyKey 'MaxIdleTime' ($idleMinutes * 60000) | Out-Null }
     else { Remove-ItemProperty -Path $TsPolicyKey -Name 'MaxIdleTime' -ErrorAction SilentlyContinue }
-    if ($keepHours -gt 0) { Set-Reg $TsPolicyKey 'MaxDisconnectionTime' ($keepHours * 3600000) }
+    if ($keepHours -gt 0) { Set-RegIfNeeded $TsPolicyKey 'MaxDisconnectionTime' ($keepHours * 3600000) | Out-Null }
     else { Remove-ItemProperty -Path $TsPolicyKey -Name 'MaxDisconnectionTime' -ErrorAction SilentlyContinue }
 
     Set-RdpPort $port $allow
@@ -589,10 +722,10 @@ function Step-MultiUser {
         $server = $env:COMPUTERNAME
     }
     if ($server) { $server = Read-Default '  授权服务器主机名' $server }
-    else { $server = (Read-Host '  授权服务器主机名或 IP（回车跳过）').Trim() }
+    else { $server = Read-Line '  授权服务器主机名或 IP（回车跳过）' }
 
-    Set-Reg $TsPolicyKey 'LicensingMode' $mode
-    if ($server) { Set-Reg $TsPolicyKey 'LicenseServers' $server 'String' }
+    Set-RegIfNeeded $TsPolicyKey 'LicensingMode' $mode | Out-Null
+    if ($server) { Set-RegIfNeeded $TsPolicyKey 'LicenseServers' $server 'String' | Out-Null }
     Write-Ok ('授权模式：{0}；授权服务器：{1}' -f $(if ($mode -eq 2) { '按设备' } else { '按用户' }), $(if ($server) { $server } else { '未指定' }))
     Write-Note '授权服务器还需要在"RD 授权管理器"(licmgr.exe) 中激活并安装购买的 CAL，这一步需手动完成。'
 }
@@ -661,12 +794,18 @@ function Write-State($State) {
 }
 
 function Test-InCidr([Net.IPAddress]$Ip, [string]$Cidr) {
-    $parts = $Cidr.Split('/')
+    if ([string]::IsNullOrWhiteSpace($Cidr)) { return $false }
+    $parts = $Cidr.Trim().Split('/')
+    if ($parts.Count -gt 2) { return $false }
     $net = $null
     if (-not [Net.IPAddress]::TryParse($parts[0], [ref]$net)) { return $false }
+    if ($Ip.IsIPv4MappedToIPv6) { $Ip = $Ip.MapToIPv4() }
+    if ($net.IsIPv4MappedToIPv6) { $net = $net.MapToIPv4() }
     if ($net.AddressFamily -ne $Ip.AddressFamily) { return $false }
     if ($parts.Count -lt 2) { return $net.Equals($Ip) }
-    $bits = [int]$parts[1]
+    $bits = 0
+    $max = if ($net.AddressFamily -eq 'InterNetworkV6') { 128 } else { 32 }
+    if (-not [int]::TryParse($parts[1], [ref]$bits) -or $bits -lt 0 -or $bits -gt $max) { return $false }
     $a = $Ip.GetAddressBytes()
     $b = $net.GetAddressBytes()
     for ($i = 0; $i -lt $a.Length; $i++) {
@@ -682,9 +821,14 @@ function Test-InCidr([Net.IPAddress]$Ip, [string]$Cidr) {
 function Resolve-ClientIp([string]$Raw) {
     if ([string]::IsNullOrWhiteSpace($Raw)) { return $null }
     $Raw = $Raw.Trim()
-    if ($Raw -notmatch '[.:]') { return $null }
+    if ($Raw -match '^\[([^\]]+)\]:\d+$') { $Raw = $Matches[1] }
+    elseif ($Raw -match '^(\d{1,3}(?:\.\d{1,3}){3}):\d+$') { $Raw = $Matches[1] }
+    if ($Raw.Contains('%') -or $Raw -notmatch '[.:]') { return $null }
     $ip = $null
     if (-not [Net.IPAddress]::TryParse($Raw, [ref]$ip)) { return $null }
+    if ($ip.AddressFamily -eq 'InterNetwork') {
+        if ($Raw -notmatch '^\d{1,3}(\.\d{1,3}){3}$' -or $ip.ToString() -ne $Raw) { return $null }
+    }
     if ($ip.IsIPv4MappedToIPv6) { $ip = $ip.MapToIPv4() }
     if ([Net.IPAddress]::IsLoopback($ip) -or $ip.IsIPv6LinkLocal) { return $null }
     if ($ip.Equals([Net.IPAddress]::Any) -or $ip.Equals([Net.IPAddress]::IPv6Any)) { return $null }
@@ -721,11 +865,10 @@ function Sync-Firewall($State) {
     }
 }
 
-$cfg   = Get-Content $CfgPath -Raw | ConvertFrom-Json
-$state = Read-State
-$now   = [datetime]::UtcNow
+$cfg = Get-Content $CfgPath -Raw | ConvertFrom-Json
 
 if ($List) {
+    $state = Read-State
     if ($state.Bans.Count -eq 0) { Write-Host 'No banned addresses.'; return }
     $state.Bans.GetEnumerator() | Sort-Object Value |
         ForEach-Object { [pscustomobject]@{ IP = $_.Key; BannedUntil = $_.Value.ToLocalTime().ToString('yyyy-MM-dd HH:mm:ss') } } |
@@ -733,98 +876,136 @@ if ($List) {
     return
 }
 
-if ($Unban) {
-    $parsed = $null
-    if (-not [Net.IPAddress]::TryParse($Unban.Trim(), [ref]$parsed)) { Write-Host "Not an IP address: $Unban"; return }
-    $key = $parsed.ToString()
-    if ($state.Bans.ContainsKey($key)) { $state.Bans.Remove($key) }
-    # Ignore this address's failures up to now, otherwise the next scan would ban it again.
-    $state.Pardons[$key] = $now
-    Write-State $state
-    Sync-Firewall $state
-    Write-Log "unban $key (manual)"
-    Write-Host "Unbanned $key"
+function Acquire-GuardLock([string]$LockPath, [int]$TimeoutSeconds = 30) {
+    $deadline = [datetime]::UtcNow.AddSeconds($TimeoutSeconds)
+    while ($true) {
+        try {
+            return [IO.File]::Open($LockPath, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+        }
+        catch [IO.IOException] {
+            if ([datetime]::UtcNow -ge $deadline) { return $null }
+            Start-Sleep -Milliseconds 200
+        }
+    }
+}
+
+# Exclusive lock file inside Program Files\ServerGuard (only SYSTEM and Administrators can open it,
+# preventing standard RDP users from squatting a Global named mutex while avoiding SYSTEM/Admin DACL mismatches).
+$lockHandle = Acquire-GuardLock (Join-Path $Base 'guard.lock') 30
+if (-not $lockHandle) {
+    Write-Log 'could not acquire guard.lock within 30s, skipping'
     return
 }
-
-# ---- collect failed logons within the window --------------------------------
-$since = (Get-Date).AddMinutes(-[int]$cfg.WindowMinutes)
-$hits = @{}
-
-function Add-Hit([string]$Source, [string]$RawIp, [datetime]$Time) {
-    $ip = Resolve-ClientIp $RawIp
-    if (-not $ip) { return }
-    if ($state.Pardons.ContainsKey($ip) -and $Time.ToUniversalTime() -le $state.Pardons[$ip]) { return }
-    if (-not $hits.ContainsKey($ip)) { $hits[$ip] = @{ sec = 0; rdp = 0; ssh = 0 } }
-    $hits[$ip][$Source]++
-}
-
-# Security 4625 (logon failure); property 19 = IpAddress. Covers RDP with NLA, SMB, etc.
 try {
-    Get-WinEvent -FilterHashtable @{ LogName = 'Security'; Id = 4625; StartTime = $since } -ErrorAction SilentlyContinue |
-        ForEach-Object {
-            if ($_.Properties.Count -gt 19) { Add-Hit 'sec' ([string]$_.Properties[19].Value) $_.TimeCreated }
+    $state = Read-State
+    $now   = [datetime]::UtcNow
+
+    if ($Unban) {
+        $parsed = $null
+        $trimmed = $Unban.Trim()
+        if (-not [Net.IPAddress]::TryParse($trimmed, [ref]$parsed)) { Write-Host "Not an IP address: $Unban"; return }
+        if ($parsed.AddressFamily -eq 'InterNetwork' -and ($trimmed -notmatch '^\d{1,3}(\.\d{1,3}){3}$' -or $parsed.ToString() -ne $trimmed)) {
+            Write-Host "Not an IP address: $Unban"; return
         }
-}
-catch { Write-Log ('security log query failed: {0}' -f $_.Exception.Message) }
+        if ($parsed.IsIPv4MappedToIPv6) { $parsed = $parsed.MapToIPv4() }
+        $key = $parsed.ToString()
+        if ($state.Bans.ContainsKey($key)) { $state.Bans.Remove($key) }
+        # Ignore this address's failures up to now, otherwise the next scan would ban it again.
+        $state.Pardons[$key] = $now
+        Write-State $state
+        Sync-Firewall $state
+        Write-Log "unban $key (manual)"
+        Write-Host "Unbanned $key"
+        return
+    }
 
-# RdpCoreTS 140: failed RDP logon with client address (fills in when 4625 carries no address).
-try {
-    Get-WinEvent -FilterHashtable @{ LogName = 'Microsoft-Windows-RemoteDesktopServices-RdpCoreTS/Operational'; Id = 140; StartTime = $since } -ErrorAction SilentlyContinue |
-        ForEach-Object {
-            if ($_.Properties.Count -gt 0) { Add-Hit 'rdp' ([string]$_.Properties[0].Value) $_.TimeCreated }
-        }
-}
-catch { }
+    # ---- collect failed logons within the window --------------------------------
+    $since = (Get-Date).AddMinutes(-[int]$cfg.WindowMinutes)
+    $hits = @{}
 
-# OpenSSH. Greedy match anchored at the end of the line, so a crafted user name
-# ("x from 1.2.3.4 port 1") cannot get someone else's address banned.
-try {
-    Get-WinEvent -FilterHashtable @{ LogName = 'OpenSSH/Operational'; StartTime = $since } -ErrorAction SilentlyContinue |
-        ForEach-Object {
-            $text = (@($_.Properties | ForEach-Object { [string]$_.Value }) -join ' ').Trim()
-            if ($text -match '(?:Failed password for|Invalid user) .* from (\S+) port \d+(?: ssh2)?$') {
-                Add-Hit 'ssh' $Matches[1] $_.TimeCreated
+    function Add-Hit([string]$Source, [string]$RawIp, [datetime]$Time) {
+        $ip = Resolve-ClientIp $RawIp
+        if (-not $ip) { return }
+        if ($state.Pardons.ContainsKey($ip) -and $Time.ToUniversalTime() -le $state.Pardons[$ip]) { return }
+        if (-not $hits.ContainsKey($ip)) { $hits[$ip] = @{ sec = 0; rdp = 0; ssh = 0 } }
+        $hits[$ip][$Source]++
+    }
+
+    # Security 4625 (logon failure); property 19 = IpAddress. Covers RDP with NLA, SMB, etc.
+    try {
+        Get-WinEvent -FilterHashtable @{ LogName = 'Security'; Id = 4625; StartTime = $since } -ErrorAction SilentlyContinue |
+            ForEach-Object {
+                if ($_.Properties.Count -gt 19) { Add-Hit 'sec' ([string]$_.Properties[19].Value) $_.TimeCreated }
             }
+    }
+    catch { Write-Log ('security log query failed: {0}' -f $_.Exception.Message) }
+
+    # RdpCoreTS 140: failed RDP logon with client address (fills in when 4625 carries no address).
+    try {
+        Get-WinEvent -FilterHashtable @{ LogName = 'Microsoft-Windows-RemoteDesktopServices-RdpCoreTS/Operational'; Id = 140; StartTime = $since } -ErrorAction SilentlyContinue |
+            ForEach-Object {
+                if ($_.Properties.Count -gt 0) { Add-Hit 'rdp' ([string]$_.Properties[0].Value) $_.TimeCreated }
+            }
+    }
+    catch { }
+
+    # OpenSSH. Greedy match anchored at the end of the line, so a crafted user name
+    # ("x from 1.2.3.4 port 1") cannot get someone else's address banned.
+    try {
+        Get-WinEvent -FilterHashtable @{ LogName = 'OpenSSH/Operational'; StartTime = $since } -ErrorAction SilentlyContinue |
+            ForEach-Object {
+                $text = (@($_.Properties | ForEach-Object { [string]$_.Value }) -join ' ').Trim()
+                if ($text -match '(?:Failed (?:password|publickey|keyboard-interactive\S*) for|Invalid user|maximum authentication attempts exceeded for) .* from (\S+) port \d+(?: ssh2(?:: [A-Za-z0-9-]+ SHA256:[A-Za-z0-9+/=]+)?)?(?: \[preauth\])?$') {
+                    Add-Hit 'ssh' $Matches[1] $_.TimeCreated
+                }
+            }
+    }
+    catch { }
+
+    # ---- decide -----------------------------------------------------------------
+    $stateChanged = $false
+    $fwChanged = $false
+
+    foreach ($ip in @($state.Bans.Keys)) {
+        if (-not (Resolve-ClientIp $ip)) {
+            $state.Bans.Remove($ip)
+            $stateChanged = $true; $fwChanged = $true
+            Write-Log "unban $ip (whitelisted)"
         }
-}
-catch { }
+        elseif ($state.Bans[$ip] -le $now) {
+            $state.Bans.Remove($ip)
+            $stateChanged = $true; $fwChanged = $true
+            Write-Log "unban $ip (expired)"
+        }
+    }
+    foreach ($ip in @($state.Pardons.Keys)) {
+        if ($state.Pardons[$ip] -lt $now.AddMinutes(-[int]$cfg.WindowMinutes)) {
+            $state.Pardons.Remove($ip)
+            $stateChanged = $true
+        }
+    }
+    foreach ($ip in $hits.Keys) {
+        if ($state.Bans.ContainsKey($ip)) { continue }
+        # 4625 and RdpCoreTS 140 can describe the same attempt, so take the larger of the two.
+        $count = [Math]::Max($hits[$ip].sec, $hits[$ip].rdp) + $hits[$ip].ssh
+        if ($count -ge [int]$cfg.Threshold) {
+            $state.Bans[$ip] = $now.AddHours([double]$cfg.BanHours)
+            $stateChanged = $true; $fwChanged = $true
+            Write-Log ('ban {0} ({1} failures in {2} min, for {3} h)' -f $ip, $count, $cfg.WindowMinutes, $cfg.BanHours)
+        }
+    }
 
-# ---- decide -----------------------------------------------------------------
-$stateChanged = $false
-$fwChanged = $false
+    if ($stateChanged) { Write-State $state }
 
-foreach ($ip in @($state.Bans.Keys)) {
-    if ($state.Bans[$ip] -le $now) {
-        $state.Bans.Remove($ip)
-        $stateChanged = $true; $fwChanged = $true
-        Write-Log "unban $ip (expired)"
+    $expectedRules = [int][Math]::Ceiling($state.Bans.Count / $ChunkSize)
+    $actualRules = @(Get-NetFirewallRule -Name "$RulePrefix*" -ErrorAction SilentlyContinue).Count
+    if ($fwChanged -or $expectedRules -ne $actualRules) {
+        try { Sync-Firewall $state }
+        catch { Write-Log ('firewall sync failed: {0}' -f $_.Exception.Message) }
     }
 }
-foreach ($ip in @($state.Pardons.Keys)) {
-    if ($state.Pardons[$ip] -lt $now.AddMinutes(-[int]$cfg.WindowMinutes)) {
-        $state.Pardons.Remove($ip)
-        $stateChanged = $true
-    }
-}
-foreach ($ip in $hits.Keys) {
-    if ($state.Bans.ContainsKey($ip)) { continue }
-    # 4625 and RdpCoreTS 140 can describe the same attempt, so take the larger of the two.
-    $count = [Math]::Max($hits[$ip].sec, $hits[$ip].rdp) + $hits[$ip].ssh
-    if ($count -ge [int]$cfg.Threshold) {
-        $state.Bans[$ip] = $now.AddHours([double]$cfg.BanHours)
-        $stateChanged = $true; $fwChanged = $true
-        Write-Log ('ban {0} ({1} failures in {2} min, for {3} h)' -f $ip, $count, $cfg.WindowMinutes, $cfg.BanHours)
-    }
-}
-
-if ($stateChanged) { Write-State $state }
-
-$expectedRules = [int][Math]::Ceiling($state.Bans.Count / $ChunkSize)
-$actualRules = @(Get-NetFirewallRule -Name "$RulePrefix*" -ErrorAction SilentlyContinue).Count
-if ($fwChanged -or $expectedRules -ne $actualRules) {
-    try { Sync-Firewall $state }
-    catch { Write-Log ('firewall sync failed: {0}' -f $_.Exception.Message) }
+finally {
+    $lockHandle.Dispose()
 }
 '@
 
@@ -870,10 +1051,11 @@ function Step-Guard {
     # --- 密码策略：关闭锁定后，强密码是第一道防线 ---
     $currentLength = 0
     [void][int]::TryParse([string]$policy['MinimumPasswordLength'], [ref]$currentLength)
-    $minLength = Read-Int '密码最小长度（8~14）' ([Math]::Max(12, [Math]::Min(14, $currentLength))) 8 14
+    $minLength = Read-Int '密码最小长度（8~20）' ([Math]::Max(12, [Math]::Min(20, $currentLength))) 8 20
     if ($minLength -eq $currentLength) { Write-Ok ('密码最小长度已是 {0}，无需改动。' -f $minLength) }
     else {
-        Invoke-Native 'net.exe' @('accounts', ('/minpwlen:{0}' -f $minLength)) | Out-Null
+        if ($minLength -le 14) { Invoke-Native 'net.exe' @('accounts', ('/minpwlen:{0}' -f $minLength)) | Out-Null }
+        else { Set-SecPolicyValues ([ordered]@{ MinimumPasswordLength = $minLength }) }
         Write-Ok ('密码最小长度已设为 {0}（只对之后设置的密码生效）。' -f $minLength)
     }
     if ($policy['PasswordComplexity'] -eq '1') { Write-Ok '密码复杂度要求已启用（Server 默认），无需改动。' }
@@ -915,19 +1097,40 @@ function Step-Guard {
     # --- IP 封禁 ---
     Write-Host ''
     Write-Host '  IP 自动封禁：同一来源 IP 在时间窗口内登录失败达到阈值，即由防火墙封禁（对 RDP 和 SSH 均生效）。'
-    $threshold = Read-Int '  失败次数阈值' 6 2 100
-    $window = Read-Int '  统计窗口（分钟）' 30 1 1440
-    $banHours = Read-Int '  封禁时长（小时）' 24 1 8760
+    $defaultThreshold = 6; $defaultWindow = 30; $defaultBanHours = 24
+    $baseWhitelist = @('127.0.0.0/8', '::1', '10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16')
+    $savedExtraWhitelist = @()
+    $existingCfgPath = Join-Path $GuardDir 'config.json'
+    if (Test-Path $existingCfgPath) {
+        try {
+            $existingCfg = Get-Content $existingCfgPath -Raw | ConvertFrom-Json
+            if ($existingCfg.Threshold) { $defaultThreshold = [Math]::Min(100, [Math]::Max(2, [int]$existingCfg.Threshold)) }
+            if ($existingCfg.WindowMinutes) { $defaultWindow = [Math]::Min(1440, [Math]::Max(1, [int]$existingCfg.WindowMinutes)) }
+            if ($existingCfg.BanHours) { $defaultBanHours = [Math]::Min(8760, [Math]::Max(1, [int]$existingCfg.BanHours)) }
+            $savedExtraWhitelist = @($existingCfg.Whitelist | ForEach-Object { [string]$_ } | Where-Object { $_ -and $_ -notin $baseWhitelist -and (Test-AddressToken $_) })
+        }
+        catch { }
+    }
 
-    $whitelist = @('127.0.0.0/8', '::1', '10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16')
+    $threshold = Read-Int '  失败次数阈值' $defaultThreshold 2 100
+    $window = Read-Int '  统计窗口（分钟）' $defaultWindow 1 1440
+    $banHours = Read-Int '  封禁时长（小时）' $defaultBanHours 1 8760
+
+    $whitelist = @($baseWhitelist)
     Write-Host ('  默认白名单（永不封禁）：{0}' -f ($whitelist -join ', '))
-    $current = @(Get-CurrentClientIps)
+    $current = @(Get-CurrentClientIps | Where-Object { $_ -notin $savedExtraWhitelist })
     if ($current.Count -gt 0) {
         Write-Host ('  检测到当前远程连接的来源 IP：{0}' -f ($current -join ', '))
-        if (Read-YesNo '  把它加入白名单？（家用宽带 IP 会变化，仅固定 IP 才有意义）' $true) { $whitelist += $current }
+        if (Read-YesNo '  把它加入白名单？（家用宽带 IP 会变化，仅固定 IP 才有意义）' $true) { $savedExtraWhitelist += $current }
     }
-    $whitelist += @(Read-AddressList '  追加白名单 IP/CIDR（逗号分隔，回车跳过）')
-    $whitelist = @($whitelist | Select-Object -Unique)
+    if ($savedExtraWhitelist.Count -gt 0) {
+        Write-Host ('  当前额外白名单：{0}' -f ($savedExtraWhitelist -join ', '))
+        $extra = @(Read-AddressList '  额外白名单 IP/CIDR（逗号分隔；回车保留当前，输入 * 清空额外白名单）' $savedExtraWhitelist)
+    }
+    else {
+        $extra = @(Read-AddressList '  追加白名单 IP/CIDR（逗号分隔，回车跳过）')
+    }
+    $whitelist = @($whitelist + $extra | Select-Object -Unique)
 
     Install-Guard $threshold $window $banHours $whitelist
     Write-Ok ('已安装 IP 封禁守护（计划任务 "{0}"，每分钟扫描一次）。' -f $GuardTask)
@@ -942,7 +1145,7 @@ function Step-GuardManage {
         return
     }
     & $GuardScript -List
-    $ip = (Read-Host '  输入要解封的 IP（回车返回）').Trim()
+    $ip = Read-Line '  输入要解封的 IP（回车返回）'
     if ($ip -ne '') { & $GuardScript -Unban $ip }
 }
 
@@ -951,9 +1154,28 @@ function Step-GuardManage {
 # ---------------------------------------------------------------------------
 function Step-Ssh {
     Write-Title 'OpenSSH Server：启用并修改端口'
-    $port = Read-Port 'SSH 端口' 10022 @((Get-RdpPort))
+    $currentPort = if (Test-SshInstalled) { Get-SshPort } else { 22 }
+    $defaultPort = if ($currentPort -ne 22) { $currentPort } else { 10022 }
+    $port = Read-Port 'SSH 端口' $defaultPort @((Get-RdpPort))
+
+    $existingAllow = @(Get-RuleAllowedAddresses 'SrvSetup-SSH-TCP')
+    if ($existingAllow.Count -gt 0) {
+        Write-Host ('  当前仅允许以下来源 IP 连接 SSH：{0}' -f ($existingAllow -join ', '))
+        $allow = @(Read-AddressList '  允许的来源 IP/CIDR（逗号分隔；回车保留当前设置，输入 * 改为不限制来源）' $existingAllow)
+    }
+    else {
+        Write-Host '  可选：只允许指定来源 IP 连接 SSH。直接回车 = 不限制来源。'
+        $allow = @(Read-AddressList '  允许的来源 IP/CIDR（逗号分隔）')
+    }
 
     if ($env:SSH_CONNECTION) {
+        if ($allow.Count -gt 0 -and $env:SSH_CLIENT) {
+            $sshClientIp = ConvertTo-CanonicalIp (($env:SSH_CLIENT -split '\s+')[0])
+            if ($sshClientIp -and -not (Test-IpAllowed $sshClientIp $allow)) {
+                Write-Note ('警告：当前 SSH 来源 IP ({0}) 不在允许列表中，应用后连接将中断且无法重连！' -f $sshClientIp)
+                if (-not (Read-YesNo '  仍要继续？' $false)) { return }
+            }
+        }
         Write-Note '你当前正通过 SSH 连接：修改端口并重启 sshd 可能中断本次连接。'
         if (-not (Read-YesNo '继续？' $false)) { return }
     }
@@ -976,30 +1198,47 @@ function Step-Ssh {
     }
     if (-not (Test-Path $SshdConfig)) { throw ('未生成配置文件：{0}' -f $SshdConfig) }
 
-    # --- 可选：管理员公钥 ---
+    # 读取当前密码登录设置，重复运行时不无故重置为 yes
     $passwordAuth = 'yes'
+    foreach ($line in Get-Content $SshdConfig) {
+        if ($line -match '^\s*PasswordAuthentication\s+(yes|no)\b') {
+            $passwordAuth = $Matches[1].ToLower()
+            break
+        }
+    }
+
+    # --- 可选：管理员公钥 ---
     Write-Host '  可选：为管理员账户添加 SSH 公钥（粘贴 ssh-ed25519 / ssh-rsa ... 整行；回车跳过）。'
-    $pubKey = (Read-Host '  公钥').Trim()
+    $pubKey = Read-Line '  公钥'
     if ($pubKey -ne '') {
         if ($pubKey -match '^(ssh-(rsa|ed25519|dss)|ecdsa-sha2-\S+|sk-\S+)\s+[A-Za-z0-9+/=]+(\s.*)?$') {
             $keyFile = $SshAdminKeys
             $existing = @()
-            if (Test-Path $keyFile) { $existing = @(Get-Content $keyFile) }
+            $rawContent = ''
+            if (Test-Path $keyFile) {
+                $rawContent = [IO.File]::ReadAllText($keyFile)
+                $existing = @(Get-Content $keyFile | ForEach-Object { $_.Trim() })
+            }
             if ($existing -notcontains $pubKey) {
-                [IO.File]::AppendAllText($keyFile, $pubKey + "`n", (New-Object Text.UTF8Encoding $false))
+                $prefix = if ($rawContent.Length -gt 0 -and -not $rawContent.EndsWith("`n")) { "`n" } else { '' }
+                [IO.File]::AppendAllText($keyFile, $prefix + $pubKey + "`n", (New-Object Text.UTF8Encoding $false))
             }
             # sshd 要求该文件只能由 Administrators 和 SYSTEM 访问
             Invoke-Native 'icacls.exe' @($keyFile, '/inheritance:r', '/grant', ('*{0}:F' -f $SidAdmins), '/grant', '*S-1-5-18:F') | Out-Null
             Write-Ok ('公钥已写入 {0}（对所有管理员账户生效）。' -f $keyFile)
-            if (Read-YesNo '  禁用 SSH 密码登录，只允许公钥？（非管理员用户需自行在 ~\.ssh\authorized_keys 放置公钥）' $false) {
-                $passwordAuth = 'no'
-            }
         }
         else { Write-Note '公钥格式无法识别，已跳过。' }
     }
 
+    $hasAdminKeys = (Test-Path $SshAdminKeys) -and @(Get-Content $SshAdminKeys | Where-Object { $_.Trim() -and $_ -notmatch '^\s*#' }).Count -gt 0
+    if ($hasAdminKeys -or $passwordAuth -eq 'no') {
+        $disablePw = Read-YesNo '  禁用 SSH 密码登录，只允许公钥？（非管理员用户需自行在 ~\.ssh\authorized_keys 放置公钥）' ($passwordAuth -eq 'no')
+        $passwordAuth = if ($disablePw) { 'no' } else { 'yes' }
+    }
+
     # --- 写入 sshd_config：在文件顶部维护一个托管块（必须位于 Match 段之前，且首次出现的值生效）---
-    $backup = '{0}.bak-{1}' -f $SshdConfig, (Get-Date -Format 'yyyyMMddHHmmss')
+    if (-not (Test-Path $BackupDir)) { New-Item -ItemType Directory -Path $BackupDir -Force | Out-Null }
+    $backup = Join-Path $BackupDir 'sshd_config.last.bak'
     Copy-Item -Path $SshdConfig -Destination $backup -Force
     $begin = '# >>> ServerSetup managed block >>>'
     $end = '# <<< ServerSetup managed block <<<'
@@ -1027,12 +1266,16 @@ function Step-Ssh {
     # sshd 不接受带 BOM 的配置文件
     [IO.File]::WriteAllLines($SshdConfig, [string[]]($block + $rest.ToArray()), (New-Object Text.UTF8Encoding $false))
 
+    $psShell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
     if (Read-YesNo '  将 SSH 默认 Shell 设为 PowerShell？（否则为 cmd.exe）' $true) {
-        Set-Reg 'HKLM:\SOFTWARE\OpenSSH' 'DefaultShell' (Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe') 'String'
+        Set-RegIfNeeded 'HKLM:\SOFTWARE\OpenSSH' 'DefaultShell' $psShell 'String' | Out-Null
+    }
+    elseif ((Get-RegValue 'HKLM:\SOFTWARE\OpenSSH' 'DefaultShell') -eq $psShell) {
+        Remove-ItemProperty -Path 'HKLM:\SOFTWARE\OpenSSH' -Name 'DefaultShell' -ErrorAction SilentlyContinue
     }
 
     # --- 防火墙：先放行新端口，再重启服务；失败则回滚配置 ---
-    Set-FwAllowRule 'SrvSetup-SSH-TCP' ('OpenSSH Server (TCP {0})' -f $port) 'TCP' $port @()
+    Set-FwAllowRule 'SrvSetup-SSH-TCP' ('OpenSSH Server (TCP {0})' -f $port) 'TCP' $port $allow
     try {
         Restart-Service sshd -Force
         (Get-Service sshd).WaitForStatus('Running', [TimeSpan]::FromSeconds(20))
@@ -1040,11 +1283,11 @@ function Step-Ssh {
     catch {
         Copy-Item -Path $backup -Destination $SshdConfig -Force
         Restart-Service sshd -Force -ErrorAction SilentlyContinue
-        throw ('sshd 使用新配置启动失败，已回滚到 {0}：{1}' -f $backup, $_.Exception.Message)
+        throw ('sshd 使用新配置启动失败，已回滚到上一份配置：{0}' -f $_.Exception.Message)
     }
     Set-Service -Name sshd -StartupType Automatic
-    if ($port -ne 22) {
-        # 安装包自带的 22 端口规则不再需要
+    if ($port -ne 22 -or $allow.Count -gt 0) {
+        # 改用了非 22 端口或限制了来源 IP 时，禁用自带的 22 全放开规则
         Get-NetFirewallRule -Name 'OpenSSH-Server-In-TCP' -ErrorAction SilentlyContinue | Disable-NetFirewallRule
     }
 
@@ -1058,14 +1301,20 @@ function Step-Ssh {
 # ---------------------------------------------------------------------------
 # 用户
 # ---------------------------------------------------------------------------
-function Read-NewPassword {
+function Read-NewPassword([int]$MinLength = 8) {
+    $effectiveMin = [Math]::Max(8, $MinLength)
     while ($true) {
         $first = Read-Host '  密码' -AsSecureString
+        if ($null -eq $first) { throw (New-Object System.OperationCanceledException '输入已取消。') }
         $second = Read-Host '  再次输入密码' -AsSecureString
+        if ($null -eq $second) { throw (New-Object System.OperationCanceledException '输入已取消。') }
         $a = (New-Object Net.NetworkCredential('', $first)).Password
         $b = (New-Object Net.NetworkCredential('', $second)).Password
         if ($a -cne $b) { Write-Note '两次输入不一致，请重新输入。'; continue }
-        if ($a.Length -lt 8) { Write-Note '密码太短（至少 8 位，建议 12 位以上并混合大小写/数字/符号）。'; continue }
+        if ($a.Length -lt $effectiveMin) {
+            Write-Note ('密码太短（当前策略要求至少 {0} 位，建议 12 位以上并混合大小写/数字/符号）。' -f $effectiveMin)
+            continue
+        }
         return $first
     }
 }
@@ -1076,11 +1325,20 @@ function Step-Users {
     Write-Info '日常使用建议给每个人单独的标准用户账户，不要共用 Administrator。'
     # Server 2025 自带的 sshd_config 只允许 administrators 和 "OpenSSH Users" 组登录
     $sshGroup = Get-LocalGroup -Name 'OpenSSH Users' -ErrorAction SilentlyContinue
+    $minPwLen = 8
+    try {
+        $pol = Get-SecPolicy
+        $parsedLen = 0
+        if ([int]::TryParse([string]$pol['MinimumPasswordLength'], [ref]$parsedLen) -and $parsedLen -gt $minPwLen) {
+            $minPwLen = $parsedLen
+        }
+    }
+    catch { }
 
     while (Read-YesNo '新增一个用户？' $true) {
-        $name = (Read-Host '  用户名').Trim()
-        if ($name -notmatch '^[^"/\\\[\]:;|=,+*?<>@\s]{1,20}$') {
-            Write-Note '用户名不合法：最长 20 个字符，不能包含空格和 " / \ [ ] : ; | = , + * ? < > @'
+        $name = Read-Line '  用户名'
+        if ($name -notmatch '^[^"/\\\[\]:;|=,+*?<>@\s]{1,20}$' -or $name -match '\.$') {
+            Write-Note '用户名不合法：最长 20 个字符，不能以句点结尾，也不能包含空格和 " / \ [ ] : ; | = , + * ? < > @'
             continue
         }
 
@@ -1096,8 +1354,20 @@ function Step-Users {
 
         try {
             if ($isNew) {
-                $password = Read-NewPassword
-                New-LocalUser -Name $name -Password $password -PasswordNeverExpires -AccountNeverExpires | Out-Null
+                while ($true) {
+                    $password = Read-NewPassword $minPwLen
+                    try {
+                        New-LocalUser -Name $name -Password $password -PasswordNeverExpires -AccountNeverExpires -ErrorAction Stop | Out-Null
+                        break
+                    }
+                    catch {
+                        if ($_.FullyQualifiedErrorId -match 'Password') {
+                            Write-Note ('密码不符合系统策略（{0}）：请满足最小长度并包含大写/小写/数字/符号中的至少三类，且不能包含用户名。' -f $_.Exception.Message)
+                            continue
+                        }
+                        throw
+                    }
+                }
             }
             $groups = @($SidUsers, $SidRdpUsers)
             if ($makeAdmin) { $groups += $SidAdmins }
@@ -1112,9 +1382,9 @@ function Step-Users {
             $role = if ($makeAdmin) { '管理员' } else { '标准用户' }
             Write-Ok ('用户 "{0}" 已就绪（{1}）。' -f $name, $role)
         }
+        catch [System.OperationCanceledException] { throw }
         catch {
             Write-Fail ('处理用户 "{0}" 失败：{1}' -f $name, $_.Exception.Message)
-            Write-Info '若提示密码不符合要求：需满足最小长度，并包含大写/小写/数字/符号中的至少三类，且不能包含用户名。'
         }
     }
 
@@ -1130,9 +1400,16 @@ function Get-ServiceStartValue([string]$Name) {
     return Get-RegValue ('{0}\{1}' -f $ServicesKey, $Name) 'Start'
 }
 
-# Start=4 即禁用。按用户服务改的是模板，已登录用户的实例到其下次登录时才消失
+# Start=4 即禁用。同时更新已创建的按用户服务实例注册表项，确保现有用户下次登录也不再启动
+function Set-ServiceAndInstancesStart([string]$Name, [int]$StartValue) {
+    Set-Reg ('{0}\{1}' -f $ServicesKey, $Name) 'Start' $StartValue
+    foreach ($instKey in @(Get-ChildItem -Path $ServicesKey -Filter ('{0}_*' -f $Name) -ErrorAction SilentlyContinue)) {
+        Set-Reg $instKey.PSPath 'Start' $StartValue
+    }
+}
+
 function Disable-ServiceByName([string]$Name) {
-    Set-Reg ('{0}\{1}' -f $ServicesKey, $Name) 'Start' 4
+    Set-ServiceAndInstancesStart $Name 4
     Get-Service -Name $Name, ('{0}_*' -f $Name) -ErrorAction SilentlyContinue |
         Where-Object { $_.Status -eq 'Running' } |
         Stop-Service -Force -ErrorAction SilentlyContinue
@@ -1146,14 +1423,15 @@ function Step-Memory {
     $ramMb = [int][Math]::Round((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory / 1MB)
     $freeMb = [int][Math]::Floor((Get-CimInstance Win32_LogicalDisk -Filter ("DeviceID='{0}'" -f $drive)).FreeSpace / 1MB)
     $paging = @(Get-RegValue $MemoryKey 'PagingFiles' | Where-Object { $_ })
-    $usage = Get-CimInstance Win32_PageFileUsage | Measure-Object -Property AllocatedBaseSize -Sum
-    $allocatedMb = [int]$usage.Sum
+    $pageUsages = @(Get-CimInstance Win32_PageFileUsage)
+    $allocatedMb = [int](($pageUsages | Measure-Object -Property AllocatedBaseSize -Sum).Sum)
+    $sysAllocatedMb = [int](($pageUsages | Where-Object { $_.Name -and $_.Name.StartsWith($drive, [StringComparison]::OrdinalIgnoreCase) } | Measure-Object -Property AllocatedBaseSize -Sum).Sum)
     Write-Host ('  物理内存 {0} MB；系统盘 {1} 可用 {2} MB' -f $ramMb, $drive, $freeMb)
-    Write-Host ('  当前分页文件设置：{0}（已分配 {1} MB）' -f $(if ($paging.Count) { $paging -join '；' } else { '无' }), $allocatedMb)
+    Write-Host ('  当前分页文件设置：{0}（共已分配 {1} MB，其中系统盘 {2} MB）' -f $(if ($paging.Count) { $paging -join '；' } else { '无' }), $allocatedMb, $sysAllocatedMb)
     Write-Host '  "?:\pagefile.sys" 表示由系统自动管理；小内存 VPS 上自动管理往往偏小，多人同时使用时容易耗尽可提交内存。'
 
-    # 现有分页文件会被新的取代，其占用的空间可以重新计入；系统盘至少保留 8 GB
-    $budgetMb = $freeMb + $allocatedMb - 8192
+    # 系统盘上现有的分页文件会被新的取代，其占用的空间可重新计入；系统盘至少保留 8 GB
+    $budgetMb = $freeMb + $sysAllocatedMb - 8192
     if ($budgetMb -lt 1024) {
         Write-Note '系统盘剩余空间不足，跳过分页文件设置。'
     }
@@ -1266,16 +1544,22 @@ function Step-Tweaks {
     $weak = @(Get-NetFirewallProfile | Where-Object { [string]$_.Enabled -ne 'True' -or [string]$_.DefaultInboundAction -eq 'Allow' })
     if ($weak.Count -eq 0) { Write-Ok '防火墙已在所有配置文件上启用且默认拒绝入站（Server 默认），无需改动。' }
     elseif (Read-YesNo ('防火墙在 {0} 配置文件上未启用或放开了入站，是否启用并默认拒绝入站？' -f (($weak | ForEach-Object { $_.Name }) -join '/')) $true) {
-        # 开启前确保正在使用的远程端口已有放行规则，避免把自己挡在外面
+        # 开启前确保正在使用的远程端口已有已启用的放行规则，避免把自己挡在外面
         if ((Get-ItemProperty $TsKey).fDenyTSConnections -eq 0) {
             $rdpPort = Get-RdpPort
-            if (-not (Get-NetFirewallRule -Name 'SrvSetup-RDP-TCP' -ErrorAction SilentlyContinue)) {
+            $rdpRule = Get-NetFirewallRule -Name 'SrvSetup-RDP-TCP' -ErrorAction SilentlyContinue
+            if (-not $rdpRule -or [string]$rdpRule.Enabled -ne 'True') {
                 Set-FwAllowRule 'SrvSetup-RDP-TCP' ('Remote Desktop (TCP {0})' -f $rdpPort) 'TCP' $rdpPort @()
                 Set-FwAllowRule 'SrvSetup-RDP-UDP' ('Remote Desktop (UDP {0})' -f $rdpPort) 'UDP' $rdpPort @()
             }
+            if ($rdpPort -ne 3389 -and (Test-Listening 3389) -and -not (Test-Listening $rdpPort)) {
+                Set-FwAllowRule 'SrvSetup-RDP-Old-TCP' 'Remote Desktop (old TCP 3389, temporary)' 'TCP' 3389 @()
+                Set-FwAllowRule 'SrvSetup-RDP-Old-UDP' 'Remote Desktop (old UDP 3389, temporary)' 'UDP' 3389 @()
+            }
         }
         $sshd = Get-Service -Name sshd -ErrorAction SilentlyContinue
-        if ($sshd -and $sshd.Status -eq 'Running' -and -not (Get-NetFirewallRule -Name 'SrvSetup-SSH-TCP' -ErrorAction SilentlyContinue)) {
+        $sshRule = Get-NetFirewallRule -Name 'SrvSetup-SSH-TCP' -ErrorAction SilentlyContinue
+        if ($sshd -and $sshd.Status -eq 'Running' -and (-not $sshRule -or [string]$sshRule.Enabled -ne 'True')) {
             $sshPort = Get-SshPort
             Set-FwAllowRule 'SrvSetup-SSH-TCP' ('OpenSSH Server (TCP {0})' -f $sshPort) 'TCP' $sshPort @()
         }
@@ -1308,6 +1592,10 @@ function Step-Tweaks {
     # --- 电源计划 ---
     if ((Get-PowerState).Scheme -eq $HighPerformanceScheme) { Write-Ok '已在使用高性能电源计划。' }
     elseif (Read-YesNo '切换到高性能电源计划？（Server 默认为"平衡"；虚拟机上的实际收益取决于宿主机）' $true) {
+        $schemes = Invoke-Native 'powercfg.exe' @('/list') -IgnoreExitCode
+        if ($schemes -notmatch [regex]::Escape($HighPerformanceScheme)) {
+            Invoke-Native 'powercfg.exe' @('/duplicatescheme', $HighPerformanceScheme, $HighPerformanceScheme) -IgnoreExitCode | Out-Null
+        }
         Invoke-Native 'powercfg.exe' @('/setactive', $HighPerformanceScheme) | Out-Null
         Write-Ok '已切换到高性能电源计划。'
     }
@@ -1590,6 +1878,7 @@ function Invoke-WithProfileHive([string]$Sid, [string]$ProfilePath, [scriptblock
         $hive = Join-Path $ProfilePath 'NTUSER.DAT'
         if (-not (Test-Path -LiteralPath $hive)) { throw '找不到该用户的 NTUSER.DAT。' }
         $root = 'HKU\SrvSetupTmp'
+        Invoke-Native 'reg.exe' @('unload', $root) -IgnoreExitCode | Out-Null
         Invoke-Native 'reg.exe' @('load', $root, $hive) | Out-Null
         $loadedHere = $true
     }
@@ -1616,8 +1905,14 @@ function Backup-ProfileLanguage([string]$Sid, [string]$AccountName, [string]$Roo
     foreach ($key in $ProfileLanguageKeys) {
         Invoke-Native 'reg.exe' @('save', ('{0}\{1}' -f $Root, $key.SubKey), (Join-Path $dir $key.File), '/y') -IgnoreExitCode | Out-Null
     }
-    $preferred = Get-RegValue ('Registry::HKEY_USERS\{0}\Control Panel\Desktop' -f $Root.Substring(4)) 'PreferredUILanguages'
-    $meta = [ordered]@{ Sid = $Sid; Account = $AccountName; HasPreferred = ($null -ne $preferred); Preferred = @($preferred | Where-Object { $_ }) }
+    $desktopKey = 'Registry::HKEY_USERS\{0}\Control Panel\Desktop' -f $Root.Substring(4)
+    $preferred = Get-RegValue $desktopKey 'PreferredUILanguages'
+    $pending = Get-RegValue $desktopKey 'PreferredUILanguagesPending'
+    $meta = [ordered]@{
+        Sid = $Sid; Account = $AccountName
+        HasPreferred = ($null -ne $preferred); Preferred = @($preferred | Where-Object { $_ })
+        HasPending = ($null -ne $pending); Pending = @($pending | Where-Object { $_ })
+    }
     Set-Content -Path $metaFile -Value (ConvertTo-Json -InputObject $meta) -Encoding UTF8
 }
 
@@ -1636,6 +1931,7 @@ function Restore-ProfileLanguage([string]$Sid) {
             $file = Join-Path $dir $key.File
             if (-not (Test-Path $file)) { continue }
             $target = '{0}\{1}' -f $root, $key.SubKey
+            Invoke-Native 'reg.exe' @('unload', 'HKLM\SrvSetupBak') -IgnoreExitCode | Out-Null
             Invoke-Native 'reg.exe' @('load', 'HKLM\SrvSetupBak', $file) | Out-Null
             try {
                 Invoke-Native 'reg.exe' @('delete', $target, '/f') -IgnoreExitCode | Out-Null
@@ -1649,6 +1945,12 @@ function Restore-ProfileLanguage([string]$Sid) {
         }
         else {
             Invoke-Native 'reg.exe' @('delete', $desktop, '/v', 'PreferredUILanguages', '/f') -IgnoreExitCode | Out-Null
+        }
+        if ($meta.HasPending -and @($meta.Pending).Count -gt 0) {
+            Invoke-Native 'reg.exe' @('add', $desktop, '/v', 'PreferredUILanguagesPending', '/t', 'REG_MULTI_SZ', '/d', (@($meta.Pending) -join '\0'), '/f') | Out-Null
+        }
+        else {
+            Invoke-Native 'reg.exe' @('delete', $desktop, '/v', 'PreferredUILanguagesPending', '/f') -IgnoreExitCode | Out-Null
         }
     }
     Remove-Item -Path $dir -Recurse -Force
@@ -1677,6 +1979,12 @@ $UndoItems = @(
             $oldPort = Get-RdpPort
             $port = [int]$original.PortNumber
             Set-RdpPort $port @()
+            if ($port -eq 3389 -and $script:Baseline.Items.Contains('fw.builtin.rdp')) {
+                $builtinOrig = $script:Baseline.Items['fw.builtin.rdp']
+                if (@($builtinOrig.PSObject.Properties | Where-Object { $_.Value -eq 'True' }).Count -gt 0) {
+                    & $FwStateSet $builtinOrig $null
+                }
+            }
             Write-Note ('请确认 VPS 服务商的安全组 / 防火墙已放行 TCP+UDP {0}。' -f $port)
             Request-RdpRestart $oldPort $port
         }
@@ -1813,16 +2121,22 @@ $UndoItems = @(
         Get = { param($src) [ordered]@{ Content = Get-TextFile $SshdConfig } }
         Set = {
             param($original, $src)
+            $service = Get-Service -Name sshd -ErrorAction SilentlyContinue
             if ($null -eq $original.Content) {
-                Write-Note '首次运行时还没有 sshd_config（OpenSSH 尚未安装），请改为撤回"OpenSSH Server 安装状态"。'
-                return $false
+                if ($service -and $service.Status -eq 'Running') {
+                    if (-not (Read-YesNo '  首次运行时 sshd 尚未生成 sshd_config；恢复初始状态需先停止 sshd 服务并删除该文件，是否继续？' $true)) { return $false }
+                    Stop-Service sshd -Force
+                }
+                Remove-Item -LiteralPath $SshdConfig -Force -ErrorAction SilentlyContinue
+                Write-Info '已删除首次启动生成的 sshd_config（下次启动 sshd 时会自动重新生成默认配置）。'
+                return
             }
+            $existingAllow = @(Get-RuleAllowedAddresses 'SrvSetup-SSH-TCP')
             [IO.File]::WriteAllText($SshdConfig, [string]$original.Content, (New-Object Text.UTF8Encoding $false))
             $port = Get-SshPort
             if (Get-NetFirewallRule -Name 'SrvSetup-SSH-TCP' -ErrorAction SilentlyContinue) {
-                Set-FwAllowRule 'SrvSetup-SSH-TCP' ('OpenSSH Server (TCP {0})' -f $port) 'TCP' $port @()
+                Set-FwAllowRule 'SrvSetup-SSH-TCP' ('OpenSSH Server (TCP {0})' -f $port) 'TCP' $port $existingAllow
             }
-            $service = Get-Service -Name sshd -ErrorAction SilentlyContinue
             if ($service -and $service.Status -eq 'Running') { Restart-Service sshd -Force }
             Write-Info ('sshd 现在使用端口 {0}。' -f $port)
         }
@@ -1933,10 +2247,16 @@ $UndoItems = @(
     [pscustomobject]@{
         Id = 'mem.compression'; Name = '内存压缩与 SysMain 服务启动方式'
         Note = '重启后生效'
-        Get = { param($src) [ordered]@{ MemoryCompression = [bool](Get-MMAgent).MemoryCompression; SysMainStart = Get-ServiceStartValue 'SysMain' } }
+        Get = {
+            param($src)
+            $mc = if (Get-Command Get-MMAgent -ErrorAction SilentlyContinue) { [bool](Get-MMAgent).MemoryCompression } else { $null }
+            [ordered]@{ MemoryCompression = $mc; SysMainStart = Get-ServiceStartValue 'SysMain' }
+        }
         Set = {
             param($original, $src)
-            if ($original.MemoryCompression) { Enable-MMAgent -MemoryCompression } else { Disable-MMAgent -MemoryCompression }
+            if ($null -ne $original.MemoryCompression -and (Get-Command Get-MMAgent -ErrorAction SilentlyContinue)) {
+                if ($original.MemoryCompression) { Enable-MMAgent -MemoryCompression } else { Disable-MMAgent -MemoryCompression }
+            }
             if ($null -ne $original.SysMainStart) { Set-Reg ('{0}\SysMain' -f $ServicesKey) 'Start' $original.SysMainStart }
             $script:RebootNeeded = $true
         }
@@ -1948,7 +2268,15 @@ $UndoItems = @(
                 @{ Path = ('{0}\{1}' -f $ServicesKey, $serviceName); Name = 'Start'; Label = $serviceName; Type = 'DWord'; KeepIfMissing = $true }
             })
         Get = $RegGet
-        Set = { param($original, $src) & $RegSet $original $src; $script:RebootNeeded = $true }
+        Set = {
+            param($original, $src)
+            & $RegSet $original $src
+            foreach ($spec in $src.Specs) {
+                $val = $original.($spec.Label)
+                if ($null -ne $val) { Set-ServiceAndInstancesStart $spec.Label ([int]$val) }
+            }
+            $script:RebootNeeded = $true
+        }
     }
     [pscustomobject]@{
         Id = 'servermanager'; Name = '服务器管理器登录时自动打开的策略'
@@ -2077,8 +2405,10 @@ $UndoItems = @(
         Id = 'lang.user'; Name = '当前用户：显示语言 / 语言列表 / 区域格式 / 所在地'
         Get = {
             param($src)
+            $overrideObj = Get-WinUILanguageOverride -ErrorAction SilentlyContinue
             [ordered]@{
                 UILanguage = Get-UserUiLanguage
+                Override = $(if ($overrideObj) { [string]$overrideObj.Name } else { '' })
                 Languages = @(Get-WinUserLanguageList | ForEach-Object { $_.LanguageTag })
                 Culture = [string](Get-RegValue 'HKCU:\Control Panel\International' 'LocaleName')
                 GeoId = [int](Get-WinHomeLocation).GeoId
@@ -2086,7 +2416,17 @@ $UndoItems = @(
         }
         Set = {
             param($original, $src)
-            Set-WinUILanguageOverride -Language $original.UILanguage
+            $hasOverrideProp = $null -ne $original.PSObject.Properties['Override']
+            if ($hasOverrideProp) {
+                if ($original.Override) { Set-WinUILanguageOverride -Language $original.Override }
+                else {
+                    Set-WinUILanguageOverride
+                    Remove-ItemProperty -Path 'HKCU:\Control Panel\Desktop' -Name 'PreferredUILanguages', 'PreferredUILanguagesPending' -ErrorAction SilentlyContinue
+                }
+            }
+            elseif ($original.UILanguage) {
+                Set-WinUILanguageOverride -Language $original.UILanguage
+            }
             $tags = @($original.Languages)
             if ($tags.Count -gt 0) {
                 $list = New-WinUserLanguageList -Language $tags[0]
@@ -2130,6 +2470,9 @@ $UndoItems = @(
                 return $false
             }
             Copy-UserInternationalSettingsToSystem -WelcomeScreen $true -NewUser $true
+            if (-not $original.UILanguage) {
+                Remove-ItemProperty -Path 'Registry::HKEY_USERS\.DEFAULT\Control Panel\Desktop' -Name 'PreferredUILanguages', 'PreferredUILanguagesPending' -ErrorAction SilentlyContinue
+            }
             $script:RebootNeeded = $true
         }
     }
@@ -2273,7 +2616,7 @@ function Step-Undo {
             if ($entry.Note) { Write-Host ('        注意：{0}' -f $entry.Note) -ForegroundColor Yellow }
         }
         Write-Host ''
-        $raw = (Read-Host '输入要撤回的编号（多个用逗号分隔；回车返回主菜单）').Trim()
+        $raw = Read-Line '输入要撤回的编号（多个用逗号分隔；回车返回主菜单）'
         if ($raw -eq '') { return }
 
         $picked = @()
@@ -2322,79 +2665,81 @@ function Show-Menu {
     if ($script:RebootNeeded) { Write-Host '   * 有更改需要重启系统后生效' -ForegroundColor Yellow }
 }
 
-# 本脚本针对 Windows Server 2025（build 26100 及以上）
-$os = Get-CimInstance Win32_OperatingSystem
-if ($os.ProductType -eq 1 -or [int]$os.BuildNumber -lt 26100) {
-    Write-Note ('本脚本针对 Windows Server 2025；当前系统是 {0} (build {1})，部分步骤可能不适用。' -f $os.Caption, $os.BuildNumber)
-    if (-not (Read-YesNo '仍要继续？' $false)) { exit }
-}
+if (-not $NoAutoRun) {
+    # 本脚本针对 Windows Server 2025（build 26100 及以上）
+    $os = Get-CimInstance Win32_OperatingSystem
+    if ($os.ProductType -eq 1 -or [int]$os.BuildNumber -lt 26100) {
+        Write-Note ('本脚本针对 Windows Server 2025；当前系统是 {0} (build {1})，部分步骤可能不适用。' -f $os.Caption, $os.BuildNumber)
+        if (-not (Read-YesNo '仍要继续？' $false)) { exit }
+    }
 
-# 必须先于任何改动：首次运行时记录原始配置
-Invoke-Step '原始配置' { Initialize-Baseline }
-if (-not $script:Baseline) {
-    Write-Note '原始配置记录失败：本次运行所做的更改将无法通过菜单 R 撤回。'
-    if (-not (Read-YesNo '仍要继续？' $false)) { exit }
-}
+    # 必须先于任何改动：首次运行时记录原始配置
+    Invoke-Step '原始配置' { Initialize-Baseline }
+    if (-not $script:Baseline) {
+        Write-Note '原始配置记录失败：本次运行所做的更改将无法通过菜单 R 撤回。'
+        if (-not (Read-YesNo '仍要继续？' $false)) { exit }
+    }
 
-# 上次运行遗留的状态：旧端口已不再监听则清理临时规则；配置端口未监听则提示待生效
-Invoke-Step '初始化' {
-    $configuredPort = Get-RdpPort
-    foreach ($rule in @(Get-NetFirewallRule -Name 'SrvSetup-RDP-Old-TCP' -ErrorAction SilentlyContinue)) {
-        $oldRulePort = [int](($rule | Get-NetFirewallPortFilter).LocalPort | Select-Object -First 1)
-        if ($oldRulePort -eq $configuredPort -or -not (Test-Listening $oldRulePort)) {
-            Get-NetFirewallRule -Name 'SrvSetup-RDP-Old-*' -ErrorAction SilentlyContinue | Remove-NetFirewallRule
-            if ($configuredPort -ne 3389) {
-                Get-NetFirewallRule -Group $FwRdpBuiltin -ErrorAction SilentlyContinue | Disable-NetFirewallRule
+    # 上次运行遗留的状态：旧端口已不再监听则清理临时规则；配置端口未监听则提示待生效
+    Invoke-Step '初始化' {
+        $configuredPort = Get-RdpPort
+        foreach ($rule in @(Get-NetFirewallRule -Name 'SrvSetup-RDP-Old-TCP' -ErrorAction SilentlyContinue)) {
+            $oldRulePort = [int](($rule | Get-NetFirewallPortFilter).LocalPort | Select-Object -First 1)
+            if ($oldRulePort -eq $configuredPort -or -not (Test-Listening $oldRulePort)) {
+                Get-NetFirewallRule -Name 'SrvSetup-RDP-Old-*' -ErrorAction SilentlyContinue | Remove-NetFirewallRule
+                Sync-BuiltinRdpFirewall $configuredPort
             }
         }
-    }
-    if ((Get-ItemProperty $TsKey).fDenyTSConnections -eq 0 -and -not (Test-Listening $configuredPort)) {
-        $script:RdpRestartPending = $true
-    }
-}
-
-$running = $true
-while ($running) {
-    Show-Menu
-    switch ((Read-Host '请选择').Trim().ToUpper()) {
-        '1' { Invoke-Step '语言' { Step-Language } }
-        '2' { Invoke-Step '远程桌面' { Step-Rdp } }
-        '3' { Invoke-Step '多用户会话' { Step-MultiUser } }
-        '4' { Invoke-Step '防爆破' { Step-Guard } }
-        '5' { Invoke-Step 'OpenSSH' { Step-Ssh } }
-        '6' { Invoke-Step '用户' { Step-Users } }
-        '7' { Invoke-Step '内存与系统占用' { Step-Memory } }
-        '8' { Invoke-Step '浏览器' { Step-Browser } }
-        '9' { Invoke-Step '其他调优' { Step-Tweaks } }
-        'A' {
-            Invoke-Step '语言' { Step-Language }
-            Invoke-Step '远程桌面' { Step-Rdp }
-            Invoke-Step '多用户会话' { Step-MultiUser }
-            Invoke-Step '防爆破' { Step-Guard }
-            Invoke-Step 'OpenSSH' { Step-Ssh }
-            Invoke-Step '用户' { Step-Users }
-            Invoke-Step '内存与系统占用' { Step-Memory }
-            Invoke-Step '浏览器' { Step-Browser }
-            Invoke-Step '其他调优' { Step-Tweaks }
-            Invoke-Step '状态' { Show-Status }
+        if ((Get-ItemProperty $TsKey).fDenyTSConnections -eq 0 -and -not (Test-Listening $configuredPort)) {
+            $script:RdpRestartPending = $true
         }
-        'B' { Invoke-Step '封禁管理' { Step-GuardManage } }
-        'S' { Invoke-Step '状态' { Show-Status } }
-        'R' { Invoke-Step '撤回' { Step-Undo } }
-        'Q' { $running = $false }
-        default { Write-Note '无效的选项。' }
     }
-}
 
-# ---------------------------------------------------------------------------
-# 收尾
-# ---------------------------------------------------------------------------
-if ($script:RdpRestartPending -or $script:RebootNeeded) {
-    Write-Host ''
-    if ($script:RdpRestartPending) {
-        Write-Note ('重启后远程桌面将改用端口 {0}，请确认安全组/端口映射已放行，再用 "IP:{0}" 连接。' -f (Get-RdpPort))
+    $running = $true
+    while ($running) {
+        Show-Menu
+        $choice = Read-Line '请选择' -AllowEof
+        if ($null -eq $choice) { break }
+        switch ($choice.ToUpper()) {
+            '1' { Invoke-Step '语言' { Step-Language } }
+            '2' { Invoke-Step '远程桌面' { Step-Rdp } }
+            '3' { Invoke-Step '多用户会话' { Step-MultiUser } }
+            '4' { Invoke-Step '防爆破' { Step-Guard } }
+            '5' { Invoke-Step 'OpenSSH' { Step-Ssh } }
+            '6' { Invoke-Step '用户' { Step-Users } }
+            '7' { Invoke-Step '内存与系统占用' { Step-Memory } }
+            '8' { Invoke-Step '浏览器' { Step-Browser } }
+            '9' { Invoke-Step '其他调优' { Step-Tweaks } }
+            'A' {
+                Invoke-Step '语言' { Step-Language }
+                Invoke-Step '远程桌面' { Step-Rdp }
+                Invoke-Step '多用户会话' { Step-MultiUser }
+                Invoke-Step '防爆破' { Step-Guard }
+                Invoke-Step 'OpenSSH' { Step-Ssh }
+                Invoke-Step '用户' { Step-Users }
+                Invoke-Step '内存与系统占用' { Step-Memory }
+                Invoke-Step '浏览器' { Step-Browser }
+                Invoke-Step '其他调优' { Step-Tweaks }
+                Invoke-Step '状态' { Show-Status }
+            }
+            'B' { Invoke-Step '封禁管理' { Step-GuardManage } }
+            'S' { Invoke-Step '状态' { Show-Status } }
+            'R' { Invoke-Step '撤回' { Step-Undo } }
+            'Q' { $running = $false }
+            default { Write-Note '无效的选项。' }
+        }
     }
-    if (Read-YesNo '有更改需要重启系统才能生效，现在重启？' $false) {
-        Restart-Computer -Force
+
+    # ---------------------------------------------------------------------------
+    # 收尾
+    # ---------------------------------------------------------------------------
+    if ($script:RdpRestartPending -or $script:RebootNeeded) {
+        Write-Host ''
+        if ($script:RdpRestartPending) {
+            Write-Note ('重启后远程桌面将改用端口 {0}，请确认安全组/端口映射已放行，再用 "IP:{0}" 连接。' -f (Get-RdpPort))
+        }
+        if (Read-YesNo '有更改需要重启系统才能生效，现在重启？' $false) {
+            Restart-Computer -Force
+        }
     }
 }
