@@ -73,6 +73,7 @@ $SshAdminKeys   = Join-Path $env:ProgramData 'ssh\administrators_authorized_keys
 $WuPolicyKey    = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate'
 $MemoryKey      = 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management'
 $ServicesKey    = 'HKLM:\SYSTEM\CurrentControlSet\Services'
+$SamKey         = 'HKLM:\SYSTEM\CurrentControlSet\Control\SAM'
 $ServerManagerPolicyKey = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\Server\ServerManager'
 $EdgePolicyKey  = 'HKLM:\SOFTWARE\Policies\Microsoft\Edge'
 $ChromePolicyKey = 'HKLM:\SOFTWARE\Policies\Google\Chrome'
@@ -378,18 +379,59 @@ function ConvertTo-CanonicalIp([string]$Raw) {
     return $ip.ToString()
 }
 
-# 当前远程连接进来的客户端 IP（用于提示加入白名单或防误锁检查）
+# 当前远程会话的客户端 IP（仅取当前已认证会话，避免把正在爆破的 TCP 连接误当成管理员）
+function Get-CurrentRdpClientIp {
+    try {
+        if (-not ('SrvSetupWts' -as [type])) {
+            Add-Type -TypeDefinition @'
+using System;
+using System.Net;
+using System.Runtime.InteropServices;
+public static class SrvSetupWts {
+    [StructLayout(LayoutKind.Sequential)]
+    private struct WTS_CLIENT_ADDRESS {
+        public uint AddressFamily;
+        [MarshalAs(UnmanagedType.ByValArray, SizeConst = 20)]
+        public byte[] Address;
+    }
+    [DllImport("wtsapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool WTSQuerySessionInformationW(IntPtr hServer, int sessionId, int wtsInfoClass, out IntPtr ppBuffer, out uint pBytesReturned);
+    [DllImport("wtsapi32.dll")]
+    private static extern void WTSFreeMemory(IntPtr pMemory);
+    public static string GetClientIp() {
+        IntPtr buf; uint len;
+        if (!WTSQuerySessionInformationW(IntPtr.Zero, -1, 14, out buf, out len) || buf == IntPtr.Zero) return null;
+        try {
+            var addr = (WTS_CLIENT_ADDRESS)Marshal.PtrToStructure(buf, typeof(WTS_CLIENT_ADDRESS));
+            if (addr.AddressFamily == 2 && addr.Address != null && addr.Address.Length >= 6) {
+                var bytes = new byte[4];
+                Array.Copy(addr.Address, 2, bytes, 0, 4);
+                return new IPAddress(bytes).ToString();
+            }
+            if (addr.AddressFamily == 23 && addr.Address != null && addr.Address.Length >= 18) {
+                var bytes = new byte[16];
+                Array.Copy(addr.Address, 2, bytes, 0, 16);
+                return new IPAddress(bytes).ToString();
+            }
+            return null;
+        }
+        finally { WTSFreeMemory(buf); }
+    }
+}
+'@
+        }
+        return [SrvSetupWts]::GetClientIp()
+    }
+    catch { return $null }
+}
+
 function Get-CurrentClientIps {
     $rawIps = @()
     if ($env:SSH_CLIENT) { $rawIps += ($env:SSH_CLIENT -split '\s+')[0] }
-    try {
-        $ports = @((Get-RdpPort), 3389)
-        if (Test-SshInstalled) { $ports += (Get-SshPort) }
-        $ports = @($ports | Select-Object -Unique)
-        $rawIps += @(Get-NetTCPConnection -State Established -LocalPort $ports -ErrorAction SilentlyContinue |
-                ForEach-Object { $_.RemoteAddress })
+    if (Test-InRdpSession) {
+        $rdpIp = Get-CurrentRdpClientIp
+        if ($rdpIp) { $rawIps += $rdpIp }
     }
-    catch { }
     return @($rawIps | ForEach-Object { ConvertTo-CanonicalIp $_ } | Where-Object { $_ } | Sort-Object -Unique)
 }
 
@@ -415,11 +457,18 @@ function Get-RuleAllowedAddresses([string]$RuleName) {
     $rule = Get-NetFirewallRule -Name $RuleName -ErrorAction SilentlyContinue
     if (-not $rule) { return @() }
     $raw = @(($rule | Get-NetFirewallAddressFilter).RemoteAddress)
-    return @($raw | ForEach-Object { ConvertFrom-FwAddressToken ([string]$_) } | Where-Object { $_ -and (Test-AddressToken $_) })
+    return @($raw | ForEach-Object { ConvertFrom-FwAddressToken ([string]$_) } | Where-Object { $_ })
 }
 
 function Set-FwAllowRule([string]$Name, [string]$DisplayName, [string]$Protocol, [int]$Port, [string[]]$RemoteAddress) {
-    Get-NetFirewallRule -Name $Name -ErrorAction SilentlyContinue | Remove-NetFirewallRule
+    $existing = Get-NetFirewallRule -Name $Name -ErrorAction SilentlyContinue
+    if ($existing) {
+        $addr = if ($RemoteAddress -and $RemoteAddress.Count -gt 0) { $RemoteAddress } else { 'Any' }
+        Set-NetFirewallRule -Name $Name -NewDisplayName $DisplayName `
+            -Direction Inbound -Action Allow -Profile Any -Enabled True `
+            -Protocol $Protocol -LocalPort $Port -RemoteAddress $addr | Out-Null
+        return
+    }
     $params = @{
         Name = $Name; DisplayName = $DisplayName; Group = $FwGroup
         Direction = 'Inbound'; Action = 'Allow'; Profile = 'Any'
@@ -640,6 +689,10 @@ function Step-Rdp {
     $existingAllow = @(Get-RuleAllowedAddresses 'SrvSetup-RDP-TCP')
     if ($existingAllow.Count -gt 0) {
         Write-Host ('  当前仅允许以下来源 IP 连接 RDP：{0}' -f ($existingAllow -join ', '))
+        $unsupported = @($existingAllow | Where-Object { -not (Test-AddressToken $_) })
+        if ($unsupported.Count -gt 0) {
+            Write-Note ('检测到脚本不直接解析的防火墙来源表达式（{0}）；直接回车将原样保留。' -f ($unsupported -join ', '))
+        }
         $allow = @(Read-AddressList '  允许的来源 IP/CIDR（逗号分隔；回车保留当前设置，输入 * 改为不限制来源）' $existingAllow)
     }
     else {
@@ -648,10 +701,16 @@ function Step-Rdp {
     }
 
     if ($allow.Count -gt 0 -and (Test-InRdpSession)) {
-        $blockedSelf = @(Get-CurrentClientIps | Where-Object { -not (Test-IpAllowed $_ $allow) })
-        if ($blockedSelf.Count -gt 0) {
-            Write-Note ('警告：检测到当前远程连接来源 IP ({0}) 不在允许列表中，应用后当前连接可能立即中断且无法重连！' -f ($blockedSelf -join ', '))
-            if (-not (Read-YesNo '  仍要应用该来源限制？' $false)) { return }
+        $unsupportedAllow = @($allow | Where-Object { -not (Test-AddressToken $_) })
+        if ($unsupportedAllow.Count -gt 0) {
+            Write-Note ('包含自定义防火墙来源表达式（{0}），无法自动核验当前连接 IP 是否在其中，请自行确认不会误锁。' -f ($unsupportedAllow -join ', '))
+        }
+        else {
+            $blockedSelf = @(Get-CurrentClientIps | Where-Object { -not (Test-IpAllowed $_ $allow) })
+            if ($blockedSelf.Count -gt 0) {
+                Write-Note ('警告：检测到当前远程连接来源 IP ({0}) 不在允许列表中，应用后当前连接可能立即中断且无法重连！' -f ($blockedSelf -join ', '))
+                if (-not (Read-YesNo '  仍要应用该来源限制？' $false)) { return }
+            }
         }
     }
 
@@ -955,7 +1014,7 @@ try {
         Get-WinEvent -FilterHashtable @{ LogName = 'OpenSSH/Operational'; StartTime = $since } -ErrorAction SilentlyContinue |
             ForEach-Object {
                 $text = (@($_.Properties | ForEach-Object { [string]$_.Value }) -join ' ').Trim()
-                if ($text -match '(?:Failed (?:password|publickey|keyboard-interactive\S*) for|Invalid user|maximum authentication attempts exceeded for) .* from (\S+) port \d+(?: ssh2(?:: [A-Za-z0-9-]+ SHA256:[A-Za-z0-9+/=]+)?)?(?: \[preauth\])?$') {
+                if ($text -match '(?:Failed (?:password|keyboard-interactive\S*) for|Invalid user|maximum authentication attempts exceeded for) .* from (\S+) port \d+(?: ssh2(?:: [A-Za-z0-9-]+ SHA256:[A-Za-z0-9+/=]+)?)?(?: \[preauth\])?$') {
                     Add-Hit 'ssh' $Matches[1] $_.TimeCreated
                 }
             }
@@ -1055,7 +1114,11 @@ function Step-Guard {
     if ($minLength -eq $currentLength) { Write-Ok ('密码最小长度已是 {0}，无需改动。' -f $minLength) }
     else {
         if ($minLength -le 14) { Invoke-Native 'net.exe' @('accounts', ('/minpwlen:{0}' -f $minLength)) | Out-Null }
-        else { Set-SecPolicyValues ([ordered]@{ MinimumPasswordLength = $minLength }) }
+        else {
+            # 最小长度超过 14 位需先启用“放宽最小密码长度限制”，否则本地策略会拒绝或截断
+            Set-Reg $SamKey 'RelaxMinimumPasswordLengthLimits' 1 'DWord'
+            Set-SecPolicyValues ([ordered]@{ MinimumPasswordLength = $minLength })
+        }
         Write-Ok ('密码最小长度已设为 {0}（只对之后设置的密码生效）。' -f $minLength)
     }
     if ($policy['PasswordComplexity'] -eq '1') { Write-Ok '密码复杂度要求已启用（Server 默认），无需改动。' }
@@ -1121,7 +1184,7 @@ function Step-Guard {
     $current = @(Get-CurrentClientIps | Where-Object { $_ -notin $savedExtraWhitelist })
     if ($current.Count -gt 0) {
         Write-Host ('  检测到当前远程连接的来源 IP：{0}' -f ($current -join ', '))
-        if (Read-YesNo '  把它加入白名单？（家用宽带 IP 会变化，仅固定 IP 才有意义）' $true) { $savedExtraWhitelist += $current }
+        if (Read-YesNo '  把它加入白名单？（家用宽带 IP 会变化，仅固定 IP 才有意义）' $false) { $savedExtraWhitelist += $current }
     }
     if ($savedExtraWhitelist.Count -gt 0) {
         Write-Host ('  当前额外白名单：{0}' -f ($savedExtraWhitelist -join ', '))
@@ -1161,6 +1224,10 @@ function Step-Ssh {
     $existingAllow = @(Get-RuleAllowedAddresses 'SrvSetup-SSH-TCP')
     if ($existingAllow.Count -gt 0) {
         Write-Host ('  当前仅允许以下来源 IP 连接 SSH：{0}' -f ($existingAllow -join ', '))
+        $unsupported = @($existingAllow | Where-Object { -not (Test-AddressToken $_) })
+        if ($unsupported.Count -gt 0) {
+            Write-Note ('检测到脚本不直接解析的防火墙来源表达式（{0}）；直接回车将原样保留。' -f ($unsupported -join ', '))
+        }
         $allow = @(Read-AddressList '  允许的来源 IP/CIDR（逗号分隔；回车保留当前设置，输入 * 改为不限制来源）' $existingAllow)
     }
     else {
@@ -1400,11 +1467,27 @@ function Get-ServiceStartValue([string]$Name) {
     return Get-RegValue ('{0}\{1}' -f $ServicesKey, $Name) 'Start'
 }
 
+function Set-ServiceStartValue([string]$ServiceName, [int]$StartValue, [string]$RegPath = $null) {
+    if (-not $RegPath) { $RegPath = '{0}\{1}' -f $ServicesKey, $ServiceName }
+    $startupMap = @{ 2 = 'Automatic'; 3 = 'Manual'; 4 = 'Disabled' }
+    if ($ServicesKey -eq 'HKLM:\SYSTEM\CurrentControlSet\Services' -and $startupMap.ContainsKey($StartValue)) {
+        $svc = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
+        if ($svc) {
+            try {
+                Set-Service -Name $ServiceName -StartupType $startupMap[$StartValue] -ErrorAction Stop
+                return
+            }
+            catch { }
+        }
+    }
+    Set-Reg $RegPath 'Start' $StartValue
+}
+
 # Start=4 即禁用。同时更新已创建的按用户服务实例注册表项，确保现有用户下次登录也不再启动
 function Set-ServiceAndInstancesStart([string]$Name, [int]$StartValue) {
-    Set-Reg ('{0}\{1}' -f $ServicesKey, $Name) 'Start' $StartValue
-    foreach ($instKey in @(Get-ChildItem -Path $ServicesKey -Filter ('{0}_*' -f $Name) -ErrorAction SilentlyContinue)) {
-        Set-Reg $instKey.PSPath 'Start' $StartValue
+    Set-ServiceStartValue $Name $StartValue
+    foreach ($instKey in @(Get-ChildItem -Path ('{0}\{1}_*' -f $ServicesKey, $Name) -ErrorAction SilentlyContinue)) {
+        Set-ServiceStartValue $instKey.PSChildName $StartValue $instKey.PSPath
     }
 }
 
@@ -1450,14 +1533,19 @@ function Step-Memory {
 
     # --- 内存压缩 ---
     if (Get-Command Get-MMAgent -ErrorAction SilentlyContinue) {
-        if ((Get-MMAgent).MemoryCompression) { Write-Ok '内存压缩已启用，无需改动。' }
-        elseif (Read-YesNo '启用内存压缩？（Server 默认关闭；用少量 CPU 换内存，小内存多用户时收益明显）' $true) {
-            # 内存压缩由 SysMain 服务承载
-            Set-Service -Name SysMain -StartupType Automatic
-            Start-Service -Name SysMain -ErrorAction SilentlyContinue
-            Enable-MMAgent -MemoryCompression
-            $script:RebootNeeded = $true
-            Write-Ok '已启用内存压缩，重启后生效。'
+        try {
+            if ((Get-MMAgent).MemoryCompression) { Write-Ok '内存压缩已启用，无需改动。' }
+            elseif (Read-YesNo '启用内存压缩？（Server 默认关闭；用少量 CPU 换内存，小内存多用户时收益明显）' $true) {
+                # 内存压缩由 SysMain 服务承载
+                Set-Service -Name SysMain -StartupType Automatic
+                Start-Service -Name SysMain -ErrorAction SilentlyContinue
+                Enable-MMAgent -MemoryCompression
+                $script:RebootNeeded = $true
+                Write-Ok '已启用内存压缩，重启后生效。'
+            }
+        }
+        catch {
+            Write-Note ('无法读取或配置内存压缩，已跳过：{0}' -f $_.Exception.Message)
         }
     }
 
@@ -1650,7 +1738,8 @@ function Show-Status {
         $paging = @(Get-RegValue $MemoryKey 'PagingFiles' | Where-Object { $_ })
         Write-Host ($row -f '分页文件设置', $(if ($paging.Count) { $paging -join '；' } else { '无' }))
         if (Get-Command Get-MMAgent -ErrorAction SilentlyContinue) {
-            Write-Host ($row -f '内存压缩', $(if ((Get-MMAgent).MemoryCompression) { '启用' } else { '未启用' }))
+            try { Write-Host ($row -f '内存压缩', $(if ((Get-MMAgent).MemoryCompression) { '启用' } else { '未启用' })) }
+            catch { }
         }
         $edgeCount = @(Get-Item -Path $EdgePolicyKey -ErrorAction SilentlyContinue | ForEach-Object { $_.Property }).Count
         Write-Host ($row -f 'Edge 策略', ('已设置 {0} 项' -f $edgeCount))
@@ -1700,6 +1789,18 @@ function ConvertTo-Snapshot($Value) {
 
 function ConvertTo-CompactJson($Value) {
     return ConvertTo-Json -InputObject $Value -Depth 8 -Compress
+}
+
+function Test-UndoEqual($Item, $Current, $Original) {
+    $cmpCurrent = $Current
+    if ($Item -and $Item.Id -eq 'lang.user' -and $null -ne $Original -and $null -eq $Original.PSObject.Properties['Override'] -and
+        $null -ne $Current -and $null -ne $Current.PSObject.Properties['Override']) {
+        $cmpCurrent = [ordered]@{}
+        foreach ($prop in $Current.PSObject.Properties) {
+            if ($prop.Name -ne 'Override') { $cmpCurrent[$prop.Name] = $prop.Value }
+        }
+    }
+    return ((ConvertTo-CompactJson $cmpCurrent) -ceq (ConvertTo-CompactJson $Original))
 }
 
 function Format-UndoValue($Value) {
@@ -1978,8 +2079,9 @@ $UndoItems = @(
             param($original, $src)
             $oldPort = Get-RdpPort
             $port = [int]$original.PortNumber
-            Set-RdpPort $port @()
-            if ($port -eq 3389 -and $script:Baseline.Items.Contains('fw.builtin.rdp')) {
+            $existingAllow = @(Get-RuleAllowedAddresses 'SrvSetup-RDP-TCP')
+            Set-RdpPort $port $existingAllow
+            if ($port -eq 3389 -and $existingAllow.Count -eq 0 -and $script:Baseline -and $script:Baseline.Items.Contains('fw.builtin.rdp')) {
                 $builtinOrig = $script:Baseline.Items['fw.builtin.rdp']
                 if (@($builtinOrig.PSObject.Properties | Where-Object { $_.Value -eq 'True' }).Count -gt 0) {
                     & $FwStateSet $builtinOrig $null
@@ -2052,6 +2154,11 @@ $UndoItems = @(
         Id = 'sec.password'; Name = '密码策略 (最小长度 / 复杂度)'
         PolicyKeys = @('MinimumPasswordLength', 'PasswordComplexity')
         Get = $SecGet; Set = $SecSet
+    }
+    [pscustomobject]@{
+        Id = 'sec.pwlenrelax'; Name = '放宽最小密码长度上限 (RelaxMinimumPasswordLengthLimits)'
+        Specs = @(@{ Path = $SamKey; Name = 'RelaxMinimumPasswordLengthLimits'; Type = 'DWord' })
+        Get = $RegGet; Set = $RegSet
     }
     [pscustomobject]@{
         Id = 'sec.maxage'; Name = '密码最长使用期限 (天，-1 = 永不过期)'
@@ -2127,8 +2234,18 @@ $UndoItems = @(
                     if (-not (Read-YesNo '  首次运行时 sshd 尚未生成 sshd_config；恢复初始状态需先停止 sshd 服务并删除该文件，是否继续？' $true)) { return $false }
                     Stop-Service sshd -Force
                 }
+                $existingAllow = @(Get-RuleAllowedAddresses 'SrvSetup-SSH-TCP')
                 Remove-Item -LiteralPath $SshdConfig -Force -ErrorAction SilentlyContinue
-                Write-Info '已删除首次启动生成的 sshd_config（下次启动 sshd 时会自动重新生成默认配置）。'
+                if (Get-NetFirewallRule -Name 'SrvSetup-SSH-TCP' -ErrorAction SilentlyContinue) {
+                    Set-FwAllowRule 'SrvSetup-SSH-TCP' 'OpenSSH Server (TCP 22)' 'TCP' 22 $existingAllow
+                }
+                if ($existingAllow.Count -eq 0 -and $script:Baseline -and $script:Baseline.Items.Contains('fw.builtin.ssh')) {
+                    $builtinSshOrig = $script:Baseline.Items['fw.builtin.ssh']
+                    if (@($builtinSshOrig.PSObject.Properties | Where-Object { $_.Value -eq 'True' }).Count -gt 0) {
+                        & $FwStateSet $builtinSshOrig $null
+                    }
+                }
+                Write-Info '已删除首次启动生成的 sshd_config，并将 SSH 防火墙规则同步为默认端口 22（下次启动 sshd 时会自动重新生成默认配置）。'
                 return
             }
             $existingAllow = @(Get-RuleAllowedAddresses 'SrvSetup-SSH-TCP')
@@ -2257,7 +2374,7 @@ $UndoItems = @(
             if ($null -ne $original.MemoryCompression -and (Get-Command Get-MMAgent -ErrorAction SilentlyContinue)) {
                 if ($original.MemoryCompression) { Enable-MMAgent -MemoryCompression } else { Disable-MMAgent -MemoryCompression }
             }
-            if ($null -ne $original.SysMainStart) { Set-Reg ('{0}\SysMain' -f $ServicesKey) 'Start' $original.SysMainStart }
+            if ($null -ne $original.SysMainStart) { Set-ServiceStartValue 'SysMain' ([int]$original.SysMainStart) }
             $script:RebootNeeded = $true
         }
     }
@@ -2270,7 +2387,6 @@ $UndoItems = @(
         Get = $RegGet
         Set = {
             param($original, $src)
-            & $RegSet $original $src
             foreach ($spec in $src.Specs) {
                 $val = $original.($spec.Label)
                 if ($null -ne $val) { Set-ServiceAndInstancesStart $spec.Label ([int]$val) }
@@ -2464,8 +2580,8 @@ $UndoItems = @(
             param($original, $src)
             # 系统只提供"把当前用户的设置复制过去"这一种写入方式，所以要求当前用户已先恢复
             $userItem = $UndoItems | Where-Object { $_.Id -eq 'lang.user' }
-            $userNow = ConvertTo-CompactJson (ConvertTo-Snapshot (& $userItem.Get $userItem))
-            if ($userNow -cne (ConvertTo-CompactJson $script:Baseline.Items['lang.user'])) {
+            $userNow = ConvertTo-Snapshot (& $userItem.Get $userItem)
+            if (-not (Test-UndoEqual $userItem $userNow $script:Baseline.Items['lang.user'])) {
                 Write-Note '请先撤回"当前用户：显示语言..."一项，本项会把当前用户的设置重新复制到欢迎屏幕和新用户默认配置。'
                 return $false
             }
@@ -2575,7 +2691,7 @@ function Get-UndoEntries {
                     }
                 }
             }
-            elseif ((ConvertTo-CompactJson $current) -cne (ConvertTo-CompactJson $original)) {
+            elseif (-not (Test-UndoEqual $item $current $original)) {
                 $show = if ($item.Show) { $item.Show } else { { param($value, $src) Format-UndoValue $value } }
                 $entries.Add([pscustomobject]@{
                         Title = $item.Name

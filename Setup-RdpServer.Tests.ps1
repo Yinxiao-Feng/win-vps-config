@@ -134,26 +134,28 @@ Describe 'Registry, Firewall Security, and Undo Logic' {
         }
     }
 
-    It 'disables built-in RDP 3389 rules when port 3389 has a source IP restriction' {
-        $script:disabledGroups = @()
-        function Get-NetFirewallRule {
-            param($Name, $Group, $ErrorAction)
-            if ($Group -eq $FwRdpBuiltin) { return @([pscustomobject]@{ Name = 'RemoteDesktop-UserMode-In-TCP'; Group = $Group }) }
-            return $null
-        }
-        function Disable-NetFirewallRule {
-            param([Parameter(ValueFromPipeline = $true)]$InputObject)
-            process { if ($InputObject) { $script:disabledGroups += $InputObject.Name } }
-        }
+    Context 'Sync-BuiltinRdpFirewall' {
+        It 'disables built-in RDP 3389 rules when port 3389 has a source IP restriction' {
+            $script:disabledGroups = @()
+            function Get-NetFirewallRule {
+                param($Name, $Group, $ErrorAction)
+                if ($Group -eq $FwRdpBuiltin) { return @([pscustomobject]@{ Name = 'RemoteDesktop-UserMode-In-TCP'; Group = $Group }) }
+                return $null
+            }
+            function Disable-NetFirewallRule {
+                param([Parameter(ValueFromPipeline = $true)]$InputObject)
+                process { if ($InputObject) { $script:disabledGroups += $InputObject.Name } }
+            }
 
-        Mock Get-RuleAllowedAddresses { return @() }
-        Sync-BuiltinRdpFirewall 3389
-        $script:disabledGroups.Count | Should Be 0
+            Mock Get-RuleAllowedAddresses { return @() }
+            Sync-BuiltinRdpFirewall 3389
+            $script:disabledGroups.Count | Should Be 0
 
-        Mock Get-RuleAllowedAddresses { return @('203.0.113.5') }
-        Sync-BuiltinRdpFirewall 3389
-        $script:disabledGroups.Count | Should Be 1
-        $script:disabledGroups[0] | Should Be 'RemoteDesktop-UserMode-In-TCP'
+            Mock Get-RuleAllowedAddresses { return @('203.0.113.5') }
+            Sync-BuiltinRdpFirewall 3389
+            $script:disabledGroups.Count | Should Be 1
+            $script:disabledGroups[0] | Should Be 'RemoteDesktop-UserMode-In-TCP'
+        }
     }
 
     It 'performs a clean Baseline -> Modify -> Get-UndoEntries -> Undo round-trip' {
@@ -199,28 +201,293 @@ Describe 'Registry, Firewall Security, and Undo Logic' {
         }
     }
 
-    It 'undoes ssh.config cleanly when original sshd_config did not exist on fresh Server 2025' {
-        $oldSshdConfig = $SshdConfig
-        $tempSshConfig = Join-Path $TestDrive 'sshd_config'
-        Set-Content -Path $tempSshConfig -Value 'Port 10022' -Encoding UTF8
-        $SshdConfig = $tempSshConfig
-        try {
-            $stoppedSsh = $false
-            Mock Get-Service { return [pscustomobject]@{ Name = 'sshd'; Status = 'Running' } }
-            Mock Read-YesNo { return $true }
-            Mock Stop-Service { $script:stoppedSshFlag = $true }
-            $script:stoppedSshFlag = $false
+    Context 'ssh.config undo' {
+        It 'undoes ssh.config cleanly when original sshd_config did not exist on fresh Server 2025' {
+            $oldSshdConfig = $SshdConfig
+            $tempSshConfig = Join-Path $TestDrive 'sshd_config'
+            Set-Content -Path $tempSshConfig -Value 'Port 10022' -Encoding UTF8
+            $SshdConfig = $tempSshConfig
+            try {
+                Mock Get-Service { return [pscustomobject]@{ Name = 'sshd'; Status = 'Running' } }
+                Mock Read-YesNo { return $true }
+                Mock Stop-Service { $script:stoppedSshFlag = $true }
+                Mock Get-RuleAllowedAddresses { return @('203.0.113.5') }
+                Mock Get-NetFirewallRule { param($Name) if ($Name -eq 'SrvSetup-SSH-TCP') { return [pscustomobject]@{ Name = 'SrvSetup-SSH-TCP' } }; return $null }
+                Mock Set-FwAllowRule {
+                    param($Name, $DisplayName, $Protocol, $Port, $RemoteAddress)
+                    $script:syncedSshRule = [pscustomobject]@{ Name = $Name; Port = $Port; Allow = @($RemoteAddress) }
+                }
+                $script:stoppedSshFlag = $false
+                $script:syncedSshRule = $null
 
-            $sshConfigItem = $UndoItems | Where-Object { $_.Id -eq 'ssh.config' }
-            $orig = [pscustomobject]@{ Content = $null }
-            $res = & $sshConfigItem.Set $orig $sshConfigItem
-            ($res -eq $false) | Should Be $false
-            $script:stoppedSshFlag | Should Be $true
-            (Test-Path $tempSshConfig) | Should Be $false
-            (& $sshConfigItem.Get $sshConfigItem).Content | Should Be $null
+                $sshConfigItem = $UndoItems | Where-Object { $_.Id -eq 'ssh.config' }
+                $orig = [pscustomobject]@{ Content = $null }
+                $res = & $sshConfigItem.Set $orig $sshConfigItem
+                ($res -eq $false) | Should Be $false
+                $script:stoppedSshFlag | Should Be $true
+                (Test-Path $tempSshConfig) | Should Be $false
+                (& $sshConfigItem.Get $sshConfigItem).Content | Should Be $null
+                ($null -ne $script:syncedSshRule) | Should Be $true
+                $script:syncedSshRule.Port | Should Be 22
+                $script:syncedSshRule.Allow.Count | Should Be 1
+                $script:syncedSshRule.Allow[0] | Should Be '203.0.113.5'
+            }
+            finally {
+                $SshdConfig = $oldSshdConfig
+            }
+        }
+    }
+
+    Context 'firewall in-place update and custom tokens' {
+        It 'updates existing firewall rules in-place without Remove-NetFirewallRule and preserves custom address tokens' {
+            function Get-NetFirewallRule {
+                param($Name, $ErrorAction)
+                return [pscustomobject]@{ Name = $Name }
+            }
+            function Get-NetFirewallAddressFilter {
+                param([Parameter(ValueFromPipeline = $true)]$AssociatedNetFirewallRule)
+                process {
+                    return [pscustomobject]@{ RemoteAddress = @('Any', '203.0.113.5/255.255.255.255', 'LocalSubnet', '192.168.1.1-192.168.1.50') }
+                }
+            }
+            $allowed = @(Get-RuleAllowedAddresses 'SrvSetup-RDP-TCP')
+            $allowed.Count | Should Be 3
+            ($allowed -contains '203.0.113.5') | Should Be $true
+            ($allowed -contains 'LocalSubnet') | Should Be $true
+            ($allowed -contains '192.168.1.1-192.168.1.50') | Should Be $true
+
+            $script:removedRule = $false
+            $script:updatedRule = $null
+            function Remove-NetFirewallRule {
+                param([Parameter(ValueFromPipeline = $true)]$InputObject, $Name)
+                $script:removedRule = $true
+            }
+            function Set-NetFirewallRule {
+                param($Name, $NewDisplayName, $Direction, $Action, $Profile, $Enabled, $Protocol, $LocalPort, $RemoteAddress)
+                $script:updatedRule = [pscustomobject]@{ Name = $Name; Port = $LocalPort; RemoteAddress = @($RemoteAddress) }
+            }
+            Set-FwAllowRule 'SrvSetup-RDP-TCP' 'Remote Desktop (TCP 13389)' 'TCP' 13389 @('LocalSubnet', '203.0.113.5')
+            $script:removedRule | Should Be $false
+            ($null -ne $script:updatedRule) | Should Be $true
+            $script:updatedRule.Port | Should Be 13389
+            $script:updatedRule.RemoteAddress.Count | Should Be 2
+        }
+    }
+
+    Context 'rdp.port undo' {
+        It 'preserves source IP restrictions when undoing rdp.port and skips re-enabling builtin 3389 rules' {
+            $oldBaseline = $script:Baseline
+            $script:Baseline = [ordered]@{
+                Items = [ordered]@{
+                    'fw.builtin.rdp' = [pscustomobject]@{ 'RemoteDesktop-UserMode-In-TCP' = 'True' }
+                }
+            }
+            try {
+                $script:rdpPortCall = $null
+                $script:builtinRestored = $false
+                Mock Get-RdpPort { return 13389 }
+                Mock Get-RuleAllowedAddresses { return @('203.0.113.5') }
+                Mock Set-RdpPort {
+                    param($Port, $Allow)
+                    $script:rdpPortCall = [pscustomobject]@{ Port = $Port; Allow = @($Allow) }
+                }
+                Mock Request-RdpRestart { }
+                Mock Set-NetFirewallRule { $script:builtinRestored = $true }
+
+                $rdpPortItem = $UndoItems | Where-Object { $_.Id -eq 'rdp.port' }
+                & $rdpPortItem.Set ([pscustomobject]@{ PortNumber = 3389 }) $rdpPortItem
+                ($null -ne $script:rdpPortCall) | Should Be $true
+                $script:rdpPortCall.Port | Should Be 3389
+                $script:rdpPortCall.Allow.Count | Should Be 1
+                $script:rdpPortCall.Allow[0] | Should Be '203.0.113.5'
+                $script:builtinRestored | Should Be $false
+            }
+            finally {
+                $script:Baseline = $oldBaseline
+            }
+        }
+    }
+
+    It 'updates both base service and per-user service instance registry keys without failing on -Filter' {
+        $oldServicesKey = $ServicesKey
+        $tempServices = 'HKCU:\Software\SrvSetupSvcTest_' + [guid]::NewGuid().ToString('N')
+        $ServicesKey = $tempServices
+        try {
+            Set-Reg "$tempServices\OneSyncSvc" 'Start' 2
+            Set-Reg "$tempServices\OneSyncSvc_4a2b3" 'Start' 2
+            Set-Reg "$tempServices\OneSyncSvc_9c8d7" 'Start' 2
+            Set-Reg "$tempServices\OtherSvc_4a2b3" 'Start' 2
+
+            Set-ServiceAndInstancesStart 'OneSyncSvc' 4
+
+            (Get-RegValue "$tempServices\OneSyncSvc" 'Start') | Should Be 4
+            (Get-RegValue "$tempServices\OneSyncSvc_4a2b3" 'Start') | Should Be 4
+            (Get-RegValue "$tempServices\OneSyncSvc_9c8d7" 'Start') | Should Be 4
+            (Get-RegValue "$tempServices\OtherSvc_4a2b3" 'Start') | Should Be 2
+
+            Set-ServiceAndInstancesStart 'OneSyncSvc' 3
+            (Get-RegValue "$tempServices\OneSyncSvc" 'Start') | Should Be 3
+            (Get-RegValue "$tempServices\OneSyncSvc_4a2b3" 'Start') | Should Be 3
         }
         finally {
-            $SshdConfig = $oldSshdConfig
+            Remove-Item -Path $tempServices -Recurse -Force -ErrorAction SilentlyContinue
+            $ServicesKey = $oldServicesKey
+        }
+    }
+
+    It 'treats legacy baseline lang.user (missing Override) as equal and allows lang.welcome undo' {
+        $oldBaseline = $script:Baseline
+        $oldUndoItems = $UndoItems
+        try {
+            $langUserItem = $UndoItems | Where-Object { $_.Id -eq 'lang.user' }
+            $langWelcomeItem = $UndoItems | Where-Object { $_.Id -eq 'lang.welcome' }
+            $legacyUserOriginal = [pscustomobject]@{
+                UILanguage = 'en-US'
+                Languages  = @('en-US')
+                Culture    = 'en-US'
+                GeoId      = 244
+            }
+            $currentUserSnapshot = ConvertTo-Snapshot ([ordered]@{
+                UILanguage = 'en-US'
+                Override   = ''
+                Languages  = @('en-US')
+                Culture    = 'en-US'
+                GeoId      = 244
+            })
+            (Test-UndoEqual $langUserItem $currentUserSnapshot $legacyUserOriginal) | Should Be $true
+
+            $UndoItems = @(
+                [pscustomobject]@{
+                    Id   = 'lang.user'
+                    Name = $langUserItem.Name
+                    Get  = {
+                        param($src)
+                        [ordered]@{
+                            UILanguage = 'en-US'
+                            Override   = ''
+                            Languages  = @('en-US')
+                            Culture    = 'en-US'
+                            GeoId      = 244
+                        }
+                    }
+                    Set  = $langUserItem.Set
+                }
+            )
+            $script:Baseline = [ordered]@{
+                Items = [ordered]@{
+                    'lang.user' = $legacyUserOriginal
+                }
+            }
+
+            @(Get-UndoEntries).Count | Should Be 0
+
+            $script:copiedWelcome = $false
+            function global:Copy-UserInternationalSettingsToSystem {
+                param($WelcomeScreen, $NewUser)
+                $script:copiedWelcome = $true
+            }
+            try {
+                $res = & $langWelcomeItem.Set ([pscustomobject]@{ Locale = 'en-US'; UILanguage = 'en-US' }) $langWelcomeItem
+                ($res -eq $false) | Should Be $false
+                $script:copiedWelcome | Should Be $true
+            }
+            finally {
+                Remove-Item -Path 'Function:\global:Copy-UserInternationalSettingsToSystem' -ErrorAction SilentlyContinue
+            }
+        }
+        finally {
+            $UndoItems = $oldUndoItems
+            $script:Baseline = $oldBaseline
+        }
+    }
+
+    Context 'Step-Memory Get-MMAgent isolation' {
+        It 'continues Step-Memory past a failing Get-MMAgent' {
+            function global:Get-MMAgent { throw 'MMAgent unsupported' }
+            try {
+                Mock Get-CimInstance {
+                    param($ClassName)
+                    if ($ClassName -eq 'Win32_ComputerSystem') { return [pscustomobject]@{ TotalPhysicalMemory = 4GB } }
+                    if ($ClassName -eq 'Win32_LogicalDisk') { return [pscustomobject]@{ FreeSpace = 2GB } }
+                    return @()
+                }
+                Mock Get-RegValue { return $null }
+                Mock Get-ServiceStartValue { return $null }
+                Mock Get-DefenderScanSettings { return [ordered]@{ ScanAvgCPULoadFactor = $null; EnableLowCpuPriority = $null } }
+                Mock Read-YesNo { return $false }
+                $script:mmNoteSeen = $false
+                Mock Write-Note { param($Text) if ($Text -match '内存压缩') { $script:mmNoteSeen = $true } }
+                Mock Write-Ok { }
+
+                Step-Memory
+                $script:mmNoteSeen | Should Be $true
+            }
+            finally {
+                Remove-Item -Path 'Function:\global:Get-MMAgent' -ErrorAction SilentlyContinue
+            }
+        }
+    }
+
+    Context 'Step-Guard RelaxMinimumPasswordLengthLimits' {
+        It 'enables RelaxMinimumPasswordLengthLimits when Step-Guard sets minimum password length > 14' {
+            $oldSamKey = $SamKey
+            $tempSamKey = 'HKCU:\Software\SrvSetupSamTest_' + [guid]::NewGuid().ToString('N')
+            $SamKey = $tempSamKey
+            try {
+                Mock Get-SecPolicy {
+                    return @{
+                        LockoutBadCount       = '0'
+                        MinimumPasswordLength = '8'
+                        PasswordComplexity    = '1'
+                        MaximumPasswordAge    = '-1'
+                    }
+                }
+                Mock Read-Int {
+                    param($Prompt, $Default)
+                    if ($Prompt -match '密码最小长度') { return 16 }
+                    return $Default
+                }
+                Mock Get-LogonAuditSetting { return 2 }
+                Mock Get-LocalUser { return @() }
+                Mock Get-CurrentClientIps { return @() }
+                Mock Read-AddressList { return @() }
+                $script:secPolicyWritten = $null
+                Mock Set-SecPolicyValues { param($Values) $script:secPolicyWritten = $Values }
+                Mock Install-Guard { }
+                Mock Write-Ok { }
+                Mock Write-Info { }
+                Mock Write-Note { }
+
+                Step-Guard
+
+                (Get-RegValue $tempSamKey 'RelaxMinimumPasswordLengthLimits') | Should Be 1
+                ($null -ne $script:secPolicyWritten) | Should Be $true
+                $script:secPolicyWritten['MinimumPasswordLength'] | Should Be 16
+            }
+            finally {
+                Remove-Item -Path $tempSamKey -Recurse -Force -ErrorAction SilentlyContinue
+                $SamKey = $oldSamKey
+            }
+        }
+    }
+
+    Context 'Get-CurrentClientIps session isolation' {
+        It 'resolves Get-CurrentClientIps from authenticated SSH/RDP sessions without scanning TCP sockets' {
+            $oldSshClient = $env:SSH_CLIENT
+            $env:SSH_CLIENT = '198.51.100.12 54321 22'
+            try {
+                Mock Test-InRdpSession { return $true }
+                Mock Get-CurrentRdpClientIp { return '::ffff:203.0.113.25' }
+                Mock Get-NetTCPConnection { throw 'Get-NetTCPConnection must not be called by Get-CurrentClientIps' }
+
+                $ips = @(Get-CurrentClientIps)
+                $ips.Count | Should Be 2
+                ($ips -contains '198.51.100.12') | Should Be $true
+                ($ips -contains '203.0.113.25') | Should Be $true
+            }
+            finally {
+                $env:SSH_CLIENT = $oldSshClient
+            }
         }
     }
 }
@@ -330,6 +597,32 @@ Describe 'ServerGuard (guard.ps1) End-to-End Daemon Behavior' {
         # Re-scanning the same past events must NOT re-ban pardoned 198.51.100.77
         & $script:guardTestScript
         $global:fwRules.Count | Should Be 0
+    }
+
+    It 'does not ban multi-key SSH users on Failed publickey while still banning Failed password' {
+        $now = Get-Date
+        Mock Get-WinEvent {
+            param($FilterHashtable)
+            if ($FilterHashtable.LogName -eq 'OpenSSH/Operational') {
+                return @(
+                    (New-FakeSsh 'Failed publickey for alice from 192.0.2.55 port 44221 ssh2: RSA SHA256:AAAA' $now.AddMinutes(-2))
+                    (New-FakeSsh 'Failed publickey for alice from 192.0.2.55 port 44222 ssh2: ED25519 SHA256:BBBB' $now.AddMinutes(-2))
+                    (New-FakeSsh 'Failed publickey for alice from 192.0.2.55 port 44223 ssh2: ECDSA SHA256:CCCC' $now.AddMinutes(-1))
+                    (New-FakeSsh 'Failed publickey for alice from 192.0.2.55 port 44224 ssh2: RSA SHA256:DDDD' $now.AddMinutes(-1))
+                    (New-FakeSsh 'Failed password for alice from 198.51.100.88 port 51001 ssh2' $now.AddMinutes(-2))
+                    (New-FakeSsh 'Failed password for alice from 198.51.100.88 port 51002 ssh2' $now.AddMinutes(-1))
+                    (New-FakeSsh 'Failed password for alice from 198.51.100.88 port 51003 ssh2' $now.AddMinutes(-1))
+                )
+            }
+            return @()
+        }
+
+        & $script:guardTestScript
+
+        $global:fwRules.Count | Should Be 1
+        $banned = @($global:fwRules['ServerGuard-Block-0'].RemoteAddress)
+        $banned.Count | Should Be 1
+        $banned[0] | Should Be '198.51.100.88'
     }
 
     It 'evicts already-banned IPs when added to Whitelist and chunks >500 bans across multiple firewall rules' {
