@@ -598,32 +598,28 @@ Describe 'Registry, Firewall Security, and Undo Logic' {
             try {
                 Mock Test-InRdpSession { return $true }
                 Mock Get-NetTCPConnection { throw 'Get-NetTCPConnection must not be called by Get-CurrentClientIps' }
+                $script:seenXpath = $null
+                $script:seenMaxEvents = $null
                 Mock Get-WinEvent {
-                    return @(
-                        [pscustomobject]@{
-                            Id         = 21
-                            Properties = @(
-                                [pscustomobject]@{ Value = 'OtherUser' }
-                                [pscustomobject]@{ Value = ($mySid + 100) }
-                                [pscustomobject]@{ Value = '192.0.2.99' }
-                            )
-                        }
-                        [pscustomobject]@{
-                            Id         = 25
-                            Properties = @(
-                                [pscustomobject]@{ Value = 'Admin' }
-                                [pscustomobject]@{ Value = $mySid }
-                                [pscustomobject]@{ Value = '::ffff:203.0.113.25' }
-                            )
-                        }
-                    )
+                    param($LogName, $FilterXPath, $MaxEvents)
+                    $script:seenXpath = $FilterXPath
+                    $script:seenMaxEvents = $MaxEvents
+                    return [pscustomobject]@{
+                        Id         = 25
+                        Properties = @(
+                            [pscustomobject]@{ Value = 'Admin' }
+                            [pscustomobject]@{ Value = $mySid }
+                            [pscustomobject]@{ Value = '::ffff:203.0.113.25' }
+                        )
+                    }
                 }
 
                 $ips = @(Get-CurrentClientIps)
+                $script:seenMaxEvents | Should Be 1
+                ($script:seenXpath -like "*SessionID=$mySid*") | Should Be $true
                 $ips.Count | Should Be 2
                 ($ips -contains '198.51.100.12') | Should Be $true
                 ($ips -contains '203.0.113.25') | Should Be $true
-                ($ips -contains '192.0.2.99') | Should Be $false
             }
             finally {
                 $env:SSH_CLIENT = $oldSshClient

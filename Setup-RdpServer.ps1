@@ -379,19 +379,14 @@ function ConvertTo-CanonicalIp([string]$Raw) {
     return $ip.ToString()
 }
 
-# 当前远程会话的客户端 IP（从服务端会话日志读取真实对端地址，避免 WTSClientAddress 自报内网 IP）
+# 当前远程会话的客户端 IP（从服务端会话日志按会话 ID 过滤读取真实对端地址，避免受其他用户登录事件挤出查询窗口）
 function Get-CurrentRdpClientIp([int]$SessionId = [System.Diagnostics.Process]::GetCurrentProcess().SessionId) {
     try {
-        $events = @(Get-WinEvent -FilterHashtable @{
-                LogName = 'Microsoft-Windows-TerminalServices-LocalSessionManager/Operational'
-                Id      = 21, 25
-            } -MaxEvents 50 -ErrorAction SilentlyContinue)
-        foreach ($ev in $events) {
-            if (-not $ev.Properties -or $ev.Properties.Count -lt 3) { continue }
-            if ([string]$ev.Properties[1].Value -ne [string]$SessionId) { continue }
+        $xpath = '*[System[(EventID=21 or EventID=25)] and UserData/EventXML[SessionID={0}]]' -f $SessionId
+        $ev = Get-WinEvent -LogName 'Microsoft-Windows-TerminalServices-LocalSessionManager/Operational' -FilterXPath $xpath -MaxEvents 1 -ErrorAction SilentlyContinue
+        if ($ev -and $ev.Properties -and $ev.Properties.Count -ge 3) {
             $addr = ([string]$ev.Properties[2].Value).Trim()
             if ($addr -and $addr -ine 'LOCAL') { return $addr }
-            break
         }
     }
     catch { }
