@@ -238,6 +238,46 @@ Describe 'Registry, Firewall Security, and Undo Logic' {
         }
     }
 
+    Context 'ssh.config undo when sshd was originally not running' {
+        It 'restores sshd StartType and removes SrvSetup-SSH-TCP instead of opening port 22' {
+            $oldSshdConfig = $SshdConfig
+            $oldBaseline = $script:Baseline
+            $tempSshConfig = Join-Path $TestDrive 'sshd_config'
+            Set-Content -Path $tempSshConfig -Value 'Port 10022' -Encoding UTF8
+            $SshdConfig = $tempSshConfig
+            $script:Baseline = [ordered]@{
+                Items = [ordered]@{
+                    'ssh.installed' = [pscustomobject]@{ Installed = $true; StartType = 'Manual'; Running = $false }
+                }
+            }
+            try {
+                $script:restoredStartType = $null
+                $script:removedSshFw = $false
+                Mock Get-Service { return [pscustomobject]@{ Name = 'sshd'; Status = 'Running' } }
+                Mock Read-YesNo { return $true }
+                Mock Stop-Service { }
+                Mock Set-Service { param($Name, $StartupType) if ($Name -eq 'sshd') { $script:restoredStartType = $StartupType } }
+                Mock Get-NetFirewallRule { param($Name) if ($Name -eq 'SrvSetup-SSH-TCP') { return [pscustomobject]@{ Name = 'SrvSetup-SSH-TCP' } }; return $null }
+                function Remove-NetFirewallRule {
+                    param([Parameter(ValueFromPipeline = $true)]$InputObject, $Name)
+                    process { $script:removedSshFw = $true }
+                }
+                Mock Set-FwAllowRule { throw 'Set-FwAllowRule must not open port 22 when sshd was originally stopped' }
+
+                $sshConfigItem = $UndoItems | Where-Object { $_.Id -eq 'ssh.config' }
+                $res = & $sshConfigItem.Set ([pscustomobject]@{ Content = $null }) $sshConfigItem
+                ($res -eq $false) | Should Be $false
+                (Test-Path $tempSshConfig) | Should Be $false
+                $script:restoredStartType | Should Be 'Manual'
+                $script:removedSshFw | Should Be $true
+            }
+            finally {
+                $SshdConfig = $oldSshdConfig
+                $script:Baseline = $oldBaseline
+            }
+        }
+    }
+
     Context 'firewall in-place update and custom tokens' {
         It 'updates existing firewall rules in-place without Remove-NetFirewallRule and preserves custom address tokens' {
             function Get-NetFirewallRule {
@@ -356,6 +396,12 @@ Describe 'Registry, Firewall Security, and Undo Logic' {
             })
             (Test-UndoEqual $langUserItem $currentUserSnapshot $legacyUserOriginal) | Should Be $true
 
+            $genericOrig = [pscustomobject]@{ Alpha = 1; Beta = 'x' }
+            $genericCurrSame = ConvertTo-Snapshot ([ordered]@{ Alpha = 1; Beta = 'x'; Gamma = 'new' })
+            $genericCurrDiff = ConvertTo-Snapshot ([ordered]@{ Alpha = 2; Beta = 'x'; Gamma = 'new' })
+            (Test-UndoEqual ([pscustomobject]@{ Id = 'any.future.item' }) $genericCurrSame $genericOrig) | Should Be $true
+            (Test-UndoEqual ([pscustomobject]@{ Id = 'any.future.item' }) $genericCurrDiff $genericOrig) | Should Be $false
+
             $UndoItems = @(
                 [pscustomobject]@{
                     Id   = 'lang.user'
@@ -401,6 +447,33 @@ Describe 'Registry, Firewall Security, and Undo Logic' {
         }
     }
 
+    Context 'Set-ServiceStartValue SCM path' {
+        It 'notifies SCM via Set-Service when available and falls back to Set-Reg on Set-Service failure' {
+            $script:scmCalls = @()
+            $script:regFallbackCalls = @()
+            Mock Get-Service { param($Name) return [pscustomobject]@{ Name = $Name } }
+            Mock Set-Service {
+                param($Name, $StartupType)
+                if ($Name -eq 'OneSyncSvc') { throw 'Access denied' }
+                $script:scmCalls += [pscustomobject]@{ Name = $Name; StartupType = $StartupType }
+            }
+            Mock Set-Reg {
+                param($Path, $Name, $Value)
+                $script:regFallbackCalls += [pscustomobject]@{ Path = $Path; Name = $Name; Value = $Value }
+            }
+
+            Set-ServiceStartValue 'DiagTrack' 4
+            $script:scmCalls.Count | Should Be 1
+            $script:scmCalls[0].Name | Should Be 'DiagTrack'
+            $script:scmCalls[0].StartupType | Should Be 'Disabled'
+            $script:regFallbackCalls.Count | Should Be 0
+
+            Set-ServiceStartValue 'OneSyncSvc' 4
+            $script:regFallbackCalls.Count | Should Be 1
+            $script:regFallbackCalls[0].Value | Should Be 4
+        }
+    }
+
     Context 'Step-Memory Get-MMAgent isolation' {
         It 'continues Step-Memory past a failing Get-MMAgent' {
             function global:Get-MMAgent { throw 'MMAgent unsupported' }
@@ -428,16 +501,43 @@ Describe 'Registry, Firewall Security, and Undo Logic' {
         }
     }
 
+    Context 'Step-Memory cancellation propagation' {
+        It 'rethrows OperationCanceledException from inside the Get-MMAgent block' {
+            function global:Get-MMAgent { return [pscustomobject]@{ MemoryCompression = $false } }
+            try {
+                Mock Get-CimInstance {
+                    param($ClassName)
+                    if ($ClassName -eq 'Win32_ComputerSystem') { return [pscustomobject]@{ TotalPhysicalMemory = 4GB } }
+                    if ($ClassName -eq 'Win32_LogicalDisk') { return [pscustomobject]@{ FreeSpace = 2GB } }
+                    return @()
+                }
+                Mock Get-RegValue { return $null }
+                Mock Read-YesNo {
+                    param($Prompt)
+                    if ($Prompt -match '内存压缩') { throw (New-Object System.OperationCanceledException 'cancelled') }
+                    return $false
+                }
+                Mock Write-Note { throw 'Write-Note must not swallow OperationCanceledException' }
+
+                { Step-Memory } | Should Throw
+            }
+            finally {
+                Remove-Item -Path 'Function:\global:Get-MMAgent' -ErrorAction SilentlyContinue
+            }
+        }
+    }
+
     Context 'Step-Guard RelaxMinimumPasswordLengthLimits' {
-        It 'enables RelaxMinimumPasswordLengthLimits when Step-Guard sets minimum password length > 14' {
+        It 'enables RelaxMinimumPasswordLengthLimits and verifies readback when minLen > 14' {
             $oldSamKey = $SamKey
             $tempSamKey = 'HKCU:\Software\SrvSetupSamTest_' + [guid]::NewGuid().ToString('N')
             $SamKey = $tempSamKey
             try {
+                $script:curMinPwLen = '8'
                 Mock Get-SecPolicy {
                     return @{
                         LockoutBadCount       = '0'
-                        MinimumPasswordLength = '8'
+                        MinimumPasswordLength = $script:curMinPwLen
                         PasswordComplexity    = '1'
                         MaximumPasswordAge    = '-1'
                     }
@@ -452,17 +552,23 @@ Describe 'Registry, Firewall Security, and Undo Logic' {
                 Mock Get-CurrentClientIps { return @() }
                 Mock Read-AddressList { return @() }
                 $script:secPolicyWritten = $null
-                Mock Set-SecPolicyValues { param($Values) $script:secPolicyWritten = $Values }
+                Mock Set-SecPolicyValues {
+                    param($Values)
+                    $script:secPolicyWritten = $Values
+                    if ($Values.Contains('MinimumPasswordLength')) { $script:curMinPwLen = [string]$Values['MinimumPasswordLength'] }
+                }
                 Mock Install-Guard { }
-                Mock Write-Ok { }
+                $script:pwOkSeen = $false
+                Mock Write-Ok { param($Text) if ($Text -match '密码最小长度已设为 16') { $script:pwOkSeen = $true } }
                 Mock Write-Info { }
-                Mock Write-Note { }
+                Mock Write-Note { param($Text) if ($Text -match '回读') { throw "Unexpected readback warning: $Text" } }
 
                 Step-Guard
 
                 (Get-RegValue $tempSamKey 'RelaxMinimumPasswordLengthLimits') | Should Be 1
                 ($null -ne $script:secPolicyWritten) | Should Be $true
                 $script:secPolicyWritten['MinimumPasswordLength'] | Should Be 16
+                $script:pwOkSeen | Should Be $true
             }
             finally {
                 Remove-Item -Path $tempSamKey -Recurse -Force -ErrorAction SilentlyContinue
@@ -471,21 +577,83 @@ Describe 'Registry, Firewall Security, and Undo Logic' {
         }
     }
 
+    Context 'sec.pwlenrelax undo guard' {
+        It 'refuses to undo sec.pwlenrelax while MinimumPasswordLength is still > 14' {
+            $relaxItem = $UndoItems | Where-Object { $_.Id -eq 'sec.pwlenrelax' }
+            $script:mockMinLen = '16'
+            Mock Get-SecPolicy { return @{ MinimumPasswordLength = $script:mockMinLen } }
+            Mock Write-Note { }
+            Mock Remove-ItemProperty { throw 'Should not remove RelaxMinimumPasswordLengthLimits while minLen > 14' }
+
+            $res = & $relaxItem.Set ([pscustomobject]@{ RelaxMinimumPasswordLengthLimits = $null }) $relaxItem
+            ($res -eq $false) | Should Be $true
+        }
+    }
+
     Context 'Get-CurrentClientIps session isolation' {
-        It 'resolves Get-CurrentClientIps from authenticated SSH/RDP sessions without scanning TCP sockets' {
+        It 'resolves server-observed RDP IP from LocalSessionManager 21/25 events without scanning TCP sockets' {
             $oldSshClient = $env:SSH_CLIENT
             $env:SSH_CLIENT = '198.51.100.12 54321 22'
+            $mySid = [System.Diagnostics.Process]::GetCurrentProcess().SessionId
             try {
                 Mock Test-InRdpSession { return $true }
-                Mock Get-CurrentRdpClientIp { return '::ffff:203.0.113.25' }
                 Mock Get-NetTCPConnection { throw 'Get-NetTCPConnection must not be called by Get-CurrentClientIps' }
+                Mock Get-WinEvent {
+                    return @(
+                        [pscustomobject]@{
+                            Id         = 21
+                            Properties = @(
+                                [pscustomobject]@{ Value = 'OtherUser' }
+                                [pscustomobject]@{ Value = ($mySid + 100) }
+                                [pscustomobject]@{ Value = '192.0.2.99' }
+                            )
+                        }
+                        [pscustomobject]@{
+                            Id         = 25
+                            Properties = @(
+                                [pscustomobject]@{ Value = 'Admin' }
+                                [pscustomobject]@{ Value = $mySid }
+                                [pscustomobject]@{ Value = '::ffff:203.0.113.25' }
+                            )
+                        }
+                    )
+                }
 
                 $ips = @(Get-CurrentClientIps)
                 $ips.Count | Should Be 2
                 ($ips -contains '198.51.100.12') | Should Be $true
                 ($ips -contains '203.0.113.25') | Should Be $true
+                ($ips -contains '192.0.2.99') | Should Be $false
             }
             finally {
+                $env:SSH_CLIENT = $oldSshClient
+            }
+        }
+    }
+
+    Context 'Step-Ssh custom address anti-lockout' {
+        It 'skips CIDR-only lockout warning when SSH allow-list contains custom firewall expressions' {
+            $oldSshConn = $env:SSH_CONNECTION
+            $oldSshClient = $env:SSH_CLIENT
+            $env:SSH_CONNECTION = '198.51.100.12 54321 203.0.113.1 22'
+            $env:SSH_CLIENT = '198.51.100.12 54321 22'
+            try {
+                Mock Test-SshInstalled { return $true }
+                Mock Get-SshPort { return 22 }
+                Mock Get-RdpPort { return 13389 }
+                Mock Read-Port { return 22 }
+                Mock Get-RuleAllowedAddresses { return @('LocalSubnet') }
+                Mock Read-AddressList { return @('LocalSubnet') }
+                Mock Test-IpAllowed { throw 'Test-IpAllowed should not be called for custom expressions' }
+                $script:customNoteSeen = $false
+                Mock Write-Note { param($Text) if ($Text -match '自定义防火墙来源表达式') { $script:customNoteSeen = $true } }
+                Mock Read-YesNo { return $false }
+
+                Step-Ssh
+                $script:customNoteSeen | Should Be $true
+            }
+            finally {
+                $env:SSH_CONNECTION = $oldSshConn
                 $env:SSH_CLIENT = $oldSshClient
             }
         }

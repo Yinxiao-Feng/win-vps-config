@@ -379,50 +379,23 @@ function ConvertTo-CanonicalIp([string]$Raw) {
     return $ip.ToString()
 }
 
-# 当前远程会话的客户端 IP（仅取当前已认证会话，避免把正在爆破的 TCP 连接误当成管理员）
-function Get-CurrentRdpClientIp {
+# 当前远程会话的客户端 IP（从服务端会话日志读取真实对端地址，避免 WTSClientAddress 自报内网 IP）
+function Get-CurrentRdpClientIp([int]$SessionId = [System.Diagnostics.Process]::GetCurrentProcess().SessionId) {
     try {
-        if (-not ('SrvSetupWts' -as [type])) {
-            Add-Type -TypeDefinition @'
-using System;
-using System.Net;
-using System.Runtime.InteropServices;
-public static class SrvSetupWts {
-    [StructLayout(LayoutKind.Sequential)]
-    private struct WTS_CLIENT_ADDRESS {
-        public uint AddressFamily;
-        [MarshalAs(UnmanagedType.ByValArray, SizeConst = 20)]
-        public byte[] Address;
-    }
-    [DllImport("wtsapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-    private static extern bool WTSQuerySessionInformationW(IntPtr hServer, int sessionId, int wtsInfoClass, out IntPtr ppBuffer, out uint pBytesReturned);
-    [DllImport("wtsapi32.dll")]
-    private static extern void WTSFreeMemory(IntPtr pMemory);
-    public static string GetClientIp() {
-        IntPtr buf; uint len;
-        if (!WTSQuerySessionInformationW(IntPtr.Zero, -1, 14, out buf, out len) || buf == IntPtr.Zero) return null;
-        try {
-            var addr = (WTS_CLIENT_ADDRESS)Marshal.PtrToStructure(buf, typeof(WTS_CLIENT_ADDRESS));
-            if (addr.AddressFamily == 2 && addr.Address != null && addr.Address.Length >= 6) {
-                var bytes = new byte[4];
-                Array.Copy(addr.Address, 2, bytes, 0, 4);
-                return new IPAddress(bytes).ToString();
-            }
-            if (addr.AddressFamily == 23 && addr.Address != null && addr.Address.Length >= 18) {
-                var bytes = new byte[16];
-                Array.Copy(addr.Address, 2, bytes, 0, 16);
-                return new IPAddress(bytes).ToString();
-            }
-            return null;
+        $events = @(Get-WinEvent -FilterHashtable @{
+                LogName = 'Microsoft-Windows-TerminalServices-LocalSessionManager/Operational'
+                Id      = 21, 25
+            } -MaxEvents 50 -ErrorAction SilentlyContinue)
+        foreach ($ev in $events) {
+            if (-not $ev.Properties -or $ev.Properties.Count -lt 3) { continue }
+            if ([string]$ev.Properties[1].Value -ne [string]$SessionId) { continue }
+            $addr = ([string]$ev.Properties[2].Value).Trim()
+            if ($addr -and $addr -ine 'LOCAL') { return $addr }
+            break
         }
-        finally { WTSFreeMemory(buf); }
     }
-}
-'@
-        }
-        return [SrvSetupWts]::GetClientIp()
-    }
-    catch { return $null }
+    catch { }
+    return $null
 }
 
 function Get-CurrentClientIps {
@@ -1113,13 +1086,23 @@ function Step-Guard {
     $minLength = Read-Int '密码最小长度（8~20）' ([Math]::Max(12, [Math]::Min(20, $currentLength))) 8 20
     if ($minLength -eq $currentLength) { Write-Ok ('密码最小长度已是 {0}，无需改动。' -f $minLength) }
     else {
-        if ($minLength -le 14) { Invoke-Native 'net.exe' @('accounts', ('/minpwlen:{0}' -f $minLength)) | Out-Null }
+        if ($minLength -le 14) {
+            Invoke-Native 'net.exe' @('accounts', ('/minpwlen:{0}' -f $minLength)) | Out-Null
+            Write-Ok ('密码最小长度已设为 {0}（只对之后设置的密码生效）。' -f $minLength)
+        }
         else {
             # 最小长度超过 14 位需先启用“放宽最小密码长度限制”，否则本地策略会拒绝或截断
             Set-Reg $SamKey 'RelaxMinimumPasswordLengthLimits' 1 'DWord'
             Set-SecPolicyValues ([ordered]@{ MinimumPasswordLength = $minLength })
+            $afterLen = 0
+            [void][int]::TryParse([string](Get-SecPolicy)['MinimumPasswordLength'], [ref]$afterLen)
+            if ($afterLen -ne $minLength) {
+                Write-Note ('已写入策略，但系统回读到的密码最小长度为 {0}（目标 {1}），请检查是否受域策略或系统限制。' -f $afterLen, $minLength)
+            }
+            else {
+                Write-Ok ('密码最小长度已设为 {0}（只对之后设置的密码生效）。' -f $minLength)
+            }
         }
-        Write-Ok ('密码最小长度已设为 {0}（只对之后设置的密码生效）。' -f $minLength)
     }
     if ($policy['PasswordComplexity'] -eq '1') { Write-Ok '密码复杂度要求已启用（Server 默认），无需改动。' }
     else {
@@ -1237,10 +1220,16 @@ function Step-Ssh {
 
     if ($env:SSH_CONNECTION) {
         if ($allow.Count -gt 0 -and $env:SSH_CLIENT) {
-            $sshClientIp = ConvertTo-CanonicalIp (($env:SSH_CLIENT -split '\s+')[0])
-            if ($sshClientIp -and -not (Test-IpAllowed $sshClientIp $allow)) {
-                Write-Note ('警告：当前 SSH 来源 IP ({0}) 不在允许列表中，应用后连接将中断且无法重连！' -f $sshClientIp)
-                if (-not (Read-YesNo '  仍要继续？' $false)) { return }
+            $unsupportedAllow = @($allow | Where-Object { -not (Test-AddressToken $_) })
+            if ($unsupportedAllow.Count -gt 0) {
+                Write-Note ('包含自定义防火墙来源表达式（{0}），无法自动核验当前连接 IP 是否在其中，请自行确认不会误锁。' -f ($unsupportedAllow -join ', '))
+            }
+            else {
+                $sshClientIp = ConvertTo-CanonicalIp (($env:SSH_CLIENT -split '\s+')[0])
+                if ($sshClientIp -and -not (Test-IpAllowed $sshClientIp $allow)) {
+                    Write-Note ('警告：当前 SSH 来源 IP ({0}) 不在允许列表中，应用后连接将中断且无法重连！' -f $sshClientIp)
+                    if (-not (Read-YesNo '  仍要继续？' $false)) { return }
+                }
             }
         }
         Write-Note '你当前正通过 SSH 连接：修改端口并重启 sshd 可能中断本次连接。'
@@ -1544,6 +1533,7 @@ function Step-Memory {
                 Write-Ok '已启用内存压缩，重启后生效。'
             }
         }
+        catch [System.OperationCanceledException] { throw }
         catch {
             Write-Note ('无法读取或配置内存压缩，已跳过：{0}' -f $_.Exception.Message)
         }
@@ -1793,11 +1783,19 @@ function ConvertTo-CompactJson($Value) {
 
 function Test-UndoEqual($Item, $Current, $Original) {
     $cmpCurrent = $Current
-    if ($Item -and $Item.Id -eq 'lang.user' -and $null -ne $Original -and $null -eq $Original.PSObject.Properties['Override'] -and
-        $null -ne $Current -and $null -ne $Current.PSObject.Properties['Override']) {
-        $cmpCurrent = [ordered]@{}
-        foreach ($prop in $Current.PSObject.Properties) {
-            if ($prop.Name -ne 'Override') { $cmpCurrent[$prop.Name] = $prop.Value }
+    if ($null -ne $Original -and $null -ne $Current -and
+        $Original -is [pscustomobject] -and $Current -is [pscustomobject]) {
+        $origProps = @($Original.PSObject.Properties)
+        $currProps = @($Current.PSObject.Properties)
+        if ($origProps.Count -gt 0 -and $currProps.Count -gt $origProps.Count) {
+            $allOrigPresent = $true
+            foreach ($p in $origProps) {
+                if ($null -eq $Current.PSObject.Properties[$p.Name]) { $allOrigPresent = $false; break }
+            }
+            if ($allOrigPresent) {
+                $cmpCurrent = [ordered]@{}
+                foreach ($p in $origProps) { $cmpCurrent[$p.Name] = $Current.($p.Name) }
+            }
         }
     }
     return ((ConvertTo-CompactJson $cmpCurrent) -ceq (ConvertTo-CompactJson $Original))
@@ -2158,7 +2156,19 @@ $UndoItems = @(
     [pscustomobject]@{
         Id = 'sec.pwlenrelax'; Name = '放宽最小密码长度上限 (RelaxMinimumPasswordLengthLimits)'
         Specs = @(@{ Path = $SamKey; Name = 'RelaxMinimumPasswordLengthLimits'; Type = 'DWord' })
-        Get = $RegGet; Set = $RegSet
+        Get = $RegGet
+        Set = {
+            param($original, $src)
+            if ($original.RelaxMinimumPasswordLengthLimits -ne 1) {
+                $curMinLen = 0
+                [void][int]::TryParse([string](Get-SecPolicy)['MinimumPasswordLength'], [ref]$curMinLen)
+                if ($curMinLen -gt 14) {
+                    Write-Note '当前密码最小长度超过 14，请先撤回"密码策略"一项，再撤回"放宽最小密码长度上限"。'
+                    return $false
+                }
+            }
+            & $RegSet $original $src
+        }
     }
     [pscustomobject]@{
         Id = 'sec.maxage'; Name = '密码最长使用期限 (天，-1 = 永不过期)'
@@ -2234,8 +2244,17 @@ $UndoItems = @(
                     if (-not (Read-YesNo '  首次运行时 sshd 尚未生成 sshd_config；恢复初始状态需先停止 sshd 服务并删除该文件，是否继续？' $true)) { return $false }
                     Stop-Service sshd -Force
                 }
-                $existingAllow = @(Get-RuleAllowedAddresses 'SrvSetup-SSH-TCP')
+                $origSsh = if ($script:Baseline -and $script:Baseline.Items.Contains('ssh.installed')) { $script:Baseline.Items['ssh.installed'] } else { $null }
                 Remove-Item -LiteralPath $SshdConfig -Force -ErrorAction SilentlyContinue
+                if ($origSsh -and -not $origSsh.Running) {
+                    if ($origSsh.Installed -and $origSsh.StartType) {
+                        Set-Service -Name sshd -StartupType $origSsh.StartType -ErrorAction SilentlyContinue
+                    }
+                    Get-NetFirewallRule -Name 'SrvSetup-SSH-TCP' -ErrorAction SilentlyContinue | Remove-NetFirewallRule
+                    Write-Info '已删除 sshd_config，恢复 sshd 原启动方式并移除本脚本创建的 SSH 防火墙规则。'
+                    return
+                }
+                $existingAllow = @(Get-RuleAllowedAddresses 'SrvSetup-SSH-TCP')
                 if (Get-NetFirewallRule -Name 'SrvSetup-SSH-TCP' -ErrorAction SilentlyContinue) {
                     Set-FwAllowRule 'SrvSetup-SSH-TCP' 'OpenSSH Server (TCP 22)' 'TCP' 22 $existingAllow
                 }
