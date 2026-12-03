@@ -11,12 +11,12 @@ PowerShell 脚本，目标是多人远程桌面的使用体验和安全性。
 powershell -ExecutionPolicy Bypass -File .\Setup-RdpServer.ps1
 ```
 
-菜单中每一项都可以单独执行、重复执行；`A` 依次执行 1~8。除"SSH 公钥"和"新增用户"外，各步骤都按
+菜单中每一项都可以单独执行、重复执行；`A` 依次执行 1–8。除"SSH 公钥"和"新增用户"外，各步骤都按
 内置默认值直接执行，不逐项询问；Server 默认已经满足的配置会被检测到并跳过。
 
 | 菜单 | 内容 | 需要输入 |
 | --- | --- | --- |
-| 1 | 安装中文语言包，系统/欢迎屏幕/新用户默认的显示语言、区域格式、系统区域改为 zh-CN | 否 |
+| 1 | 安装中文语言包，将系统/欢迎屏幕/新用户默认的显示语言、区域格式、系统区域改为 zh-CN，并默认使用中文输入法（保留英文键盘为第二输入法） | 否 |
 | 2 | 启用 RDP，端口改为 13389，确保 NLA + TLS 和连接保活，添加防火墙规则 | 否 |
 | 3 | 关闭账户锁定和密码过期，安装按来源 IP 自动封禁的守护 | 否 |
 | 4 | 启用系统自带的 OpenSSH Server，端口改为 10022，默认 Shell 设为 PowerShell | 可粘贴管理员公钥，并选择是否禁用密码登录 |
@@ -34,7 +34,7 @@ powershell -ExecutionPolicy Bypass -File .\Setup-RdpServer.ps1
 
 - RDP 端口 13389，SSH 端口 10022。
 - IP 封禁：同一来源 30 分钟内登录失败 6 次，封禁 24 小时；白名单只含本机和内网段。
-- 分页文件：初始 = 物理内存（2~16 GB），最大 = 2 倍物理内存（4~32 GB），系统盘至少留 8 GB。
+- 分页文件：初始 = 物理内存（2–16 GB），最大 = 2 倍物理内存（4–32 GB），系统盘至少留 8 GB。
 
 封禁守护安装在 `C:\Program Files\ServerGuard`，由计划任务 `ServerGuard` 每分钟运行一次。安装后的参数
 和白名单在该目录的 `config.json` 里，可以直接编辑（例如加入自己的固定 IP）；重复执行菜单 3 不会覆盖它。
@@ -59,12 +59,13 @@ powershell -ExecutionPolicy Bypass -File .\Setup-RdpServer.ps1
 - **账户不再锁定**：防爆破依靠 IP 封禁，请为所有账户使用强密码。自己输错密码过多也会被封，
   届时从 VPS 服务商的控制台登录，用菜单 B 解封。
 - 语言包需要本机能访问 Windows Update。
-- `Setup-RdpServer.ps1` 必须保持 UTF-8 with BOM 编码，否则 Windows PowerShell 5.1 会把中文读成乱码。
+- `Setup-RdpServer.ps1` 与 `Setup-RdpServer.Tests.ps1` 必须保持 UTF-8 with BOM + CRLF，否则 Windows PowerShell 5.1 会把中文读成乱码。
 
 ## 测试
 
-在 Windows 上用系统自带的 Pester 运行：
+[Setup-RdpServer.Tests.ps1](Setup-RdpServer.Tests.ps1) 基于 Pester 3.4+，覆盖文件编码（UTF-8 with BOM / CRLF）、语法解析、撤回闭环和
+`ServerGuard` 守护行为。在 Windows 上运行：
 
 ```powershell
-Invoke-Pester .\Setup-RdpServer.Tests.ps1
+Invoke-Pester -Path .\Setup-RdpServer.Tests.ps1 -PassThru
 ```
