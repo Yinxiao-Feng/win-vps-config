@@ -1,7 +1,9 @@
 ﻿#Requires -Version 5.1
 <#
 .SYNOPSIS
-    把 Windows Server 2025 Standard (Desktop Experience) 的 VPS 配置成多人远程桌面服务器。
+    把一台 Windows VPS 配置成多人远程桌面服务器。
+    支持 Windows Server 2025 (Desktop Experience) 和 Windows 11 24H2（含 Enterprise LTSC 2024），
+    en-US 或 zh-CN 镜像均可；系统相关的判断一律使用 SID、GUID、资源 ID 和数值，不依赖显示语言。
 
 .DESCRIPTION
     菜单式执行，每一步都可单独运行、重复运行。除"SSH 公钥"和"新增用户"外，各步骤都按内置默认值
@@ -41,6 +43,7 @@ if (-not $NoAutoRun) {
             else { Start-Process -FilePath $psExe -ArgumentList $argList -Verb RunAs }
         }
         catch {
+            Write-Host 'Administrator rights are required: run this script from an elevated Windows PowerShell.' -ForegroundColor Red
             Write-Host '需要管理员权限：请在"以管理员身份运行"的 Windows PowerShell 中执行本脚本。' -ForegroundColor Red
         }
         exit
@@ -48,6 +51,19 @@ if (-not $NoAutoRun) {
 }
 
 $ErrorActionPreference = 'Stop'
+
+# en-US 镜像的传统控制台（conhost，代码页 437）默认字体没有中文字形，本脚本的菜单会显示成方块。
+# 把输出代码页切到 936 后，控制台会换用带中文字形的字体。Windows Terminal 和 SSH 会话本来就能
+# 显示中文，zh-CN 镜像的代码页本来就是 936，这几种情况都不处理。
+if (-not $NoAutoRun -and -not $env:WT_SESSION -and -not $env:SSH_CONNECTION) {
+    try {
+        if ([Console]::OutputEncoding.CodePage -ne 936) {
+            [Console]::OutputEncoding = [Text.Encoding]::GetEncoding(936)
+            Write-Host 'If the Chinese text below is unreadable, run this script in Windows Terminal (wt.exe) or over SSH.' -ForegroundColor DarkGray
+        }
+    }
+    catch { }
+}
 
 # ---------------------------------------------------------------------------
 # 可调默认值
@@ -124,6 +140,7 @@ $SidRdpUsers    = 'S-1-5-32-555'
 
 $script:RebootNeeded = $false
 $script:Baseline     = $null
+$script:IsServer     = $null
 
 # ---------------------------------------------------------------------------
 # 通用辅助函数
@@ -243,6 +260,24 @@ function Get-LogonAuditSetting {
     finally { Remove-Item $tmp -Force -ErrorAction SilentlyContinue }
 }
 
+# Windows Server 还是客户端系统（Windows 11）。ProductType：1 = 客户端，2 / 3 = Server
+function Test-ServerOs {
+    if ($null -eq $script:IsServer) { $script:IsServer = ((Get-CimInstance Win32_OperatingSystem).ProductType -ne 1) }
+    return $script:IsServer
+}
+
+# 系统显示语言、系统区域和当前会话的界面语言是否都已是简体中文
+# （zh-CN 镜像本来如此；en-US 镜像在执行菜单 1 并重启之后也是）
+function Test-ChineseApplied {
+    try {
+        $systemUi = ''
+        if (Get-Command Get-SystemPreferredUILanguage -ErrorAction SilentlyContinue) { $systemUi = [string](Get-SystemPreferredUILanguage) }
+        if (-not $systemUi) { $systemUi = [Globalization.CultureInfo]::InstalledUICulture.Name }
+        return ($systemUi -eq 'zh-CN' -and (Get-WinSystemLocale).Name -eq 'zh-CN' -and (Get-UICulture).Name -eq 'zh-CN')
+    }
+    catch { return $false }
+}
+
 function Get-RdpPort { return [int](Get-ItemProperty -Path $RdpKey -Name PortNumber).PortNumber }
 
 function Get-SshPort {
@@ -283,8 +318,12 @@ function Set-RdpFirewall {
 function Step-Language {
     Write-Title '系统语言 → 简体中文 (zh-CN)'
     $lang = 'zh-CN'
+    if (Test-ChineseApplied) {
+        Write-Ok '系统显示语言、系统区域和当前界面语言已是简体中文，无需改动。'
+        return
+    }
     if (-not (Get-Command Install-Language -ErrorAction SilentlyContinue)) {
-        throw '系统缺少 Install-Language 命令（需要 Windows Server 2025 / Windows 11 22H2 及以上版本）。'
+        throw '系统缺少 Install-Language 命令（需要 Windows Server 2025 或 Windows 11 22H2 及以上版本）。'
     }
 
     $installed = Get-InstalledLanguage | Where-Object { $_.LanguageId -eq $lang }
@@ -649,12 +688,14 @@ function Step-Ssh {
         if (-not (Read-YesNo '继续？' $false)) { return }
     }
 
-    if (Get-Service -Name sshd -ErrorAction SilentlyContinue) { Write-Ok 'OpenSSH Server 已随系统安装。' }
+    # Server 2025 自带 OpenSSH Server（未启用）；Windows 11 只带客户端，服务端要作为可选功能安装
+    if (Get-Service -Name sshd -ErrorAction SilentlyContinue) { Write-Ok 'OpenSSH Server 已安装。' }
     else {
         $capability = Get-WindowsCapability -Online -Name 'OpenSSH.Server*' | Select-Object -First 1
-        if (-not $capability) { throw '未找到 OpenSSH Server 组件。' }
-        Write-Info '正在安装 OpenSSH Server（需要联网访问 Windows Update）...'
-        Add-WindowsCapability -Online -Name $capability.Name | Out-Null
+        if (-not $capability) { throw '未找到 OpenSSH Server 可选功能。' }
+        Write-Info '正在安装 OpenSSH Server（需要联网访问 Windows Update，可能需要几分钟）...'
+        try { Add-WindowsCapability -Online -Name $capability.Name | Out-Null }
+        catch { throw ('OpenSSH Server 安装失败：{0}。请确认本机能访问 Windows Update（未被 WSUS / 代理拦截）后重试。' -f $_.Exception.Message) }
         Write-Ok 'OpenSSH Server 安装完成。'
     }
 
@@ -753,9 +794,11 @@ function Read-NewPassword {
 
 function Step-Users {
     Write-Title '新增远程桌面用户'
-    Write-Info '新用户加入 Remote Desktop Users 和 OpenSSH Users 组，密码永不过期。'
-    Write-Info 'Windows Server 默认最多 2 人同时在线；此项不在菜单 R 的撤回范围内，删除用户请手动操作。'
-    # Server 2025 自带的 sshd_config 只允许 administrators 和 "OpenSSH Users" 组登录
+    Write-Info '新用户加入 Remote Desktop Users 组（以及 OpenSSH Users 组，如果系统里有），密码永不过期。'
+    if (Test-ServerOs) { Write-Info 'Windows Server 默认最多 2 人同时在线。' }
+    else { Write-Info 'Windows 11 同一时刻只允许 1 个交互式会话：后登录的用户会把前一个用户的会话断开。' }
+    Write-Info '此项不在菜单 R 的撤回范围内，删除用户请手动操作。'
+    # 较新的 OpenSSH 默认配置只允许 administrators 和 "OpenSSH Users" 组登录；系统里没有这个组时跳过
     $sshGroup = Get-LocalGroup -Name 'OpenSSH Users' -ErrorAction SilentlyContinue
 
     while ($true) {
@@ -829,7 +872,7 @@ function Step-Memory {
         Write-Ok ('分页文件已设为初始 {0} MB、最大 {1} MB（物理内存 {2} MB），重启后生效。' -f $initial, $maximum, $ramMb)
     }
 
-    # --- 内存压缩：Server 默认关闭；用少量 CPU 换内存，由 SysMain 服务承载 ---
+    # --- 内存压缩：Server 默认关闭（Windows 11 默认已开）；用少量 CPU 换内存，由 SysMain 服务承载 ---
     try {
         if ((Get-MMAgent -ErrorAction Stop).MemoryCompression) { Write-Ok '内存压缩已启用。' }
         else {
@@ -859,7 +902,8 @@ function Step-Memory {
     else { Write-Ok ('已禁用后台服务：{0}' -f ($disabled -join ', ')) }
 
     # --- 服务器管理器：默认每个管理员登录都会自动打开，单个实例就要占用上百 MB ---
-    if (Set-RegIfNeeded $ServerManagerPolicyKey 'DoNotOpenAtLogon' 1) { Write-Ok '服务器管理器不再随管理员登录自动打开。' }
+    if (-not (Test-ServerOs)) { Write-Info '客户端系统没有服务器管理器，跳过。' }
+    elseif (Set-RegIfNeeded $ServerManagerPolicyKey 'DoNotOpenAtLogon' 1) { Write-Ok '服务器管理器不再随管理员登录自动打开。' }
     else { Write-Ok '服务器管理器已设为登录时不自动打开。' }
 
     # --- Defender：保留实时防护，只限制扫描对 CPU 的占用 ---
@@ -933,7 +977,8 @@ function Show-Status {
     Write-Title '当前状态'
     $row = '  {0,-24}{1}'
     $os = Get-CimInstance Win32_OperatingSystem
-    Write-Host ($row -f '系统', ('{0} (build {1})' -f $os.Caption, $os.BuildNumber))
+    $sessions = if (Test-ServerOs) { '最多 2 个并发会话' } else { '同一时刻 1 个会话' }
+    Write-Host ($row -f '系统', ('{0} (build {1})，{2}' -f $os.Caption, $os.BuildNumber, $sessions))
 
     $port = Get-RdpPort
     Write-Host ($row -f '远程桌面', $(if ((Get-RegValue $TsKey 'fDenyTSConnections') -eq 0) { '已启用' } else { '未启用' }))
@@ -966,7 +1011,7 @@ function Show-Status {
     catch { }
     $edgeCount = @(Get-Item -Path $EdgePolicyKey -ErrorAction SilentlyContinue | ForEach-Object { $_.Property }).Count
     Write-Host ($row -f 'Edge 策略', ('已设置 {0} 项' -f $edgeCount))
-    Write-Host ($row -f '系统显示语言', (Get-UICulture).Name)
+    Write-Host ($row -f '界面语言 / 系统区域', ('{0} / {1}' -f (Get-UICulture).Name, (Get-WinSystemLocale).Name))
 
     try {
         $members = @(Get-LocalGroupMember -SID $SidRdpUsers | ForEach-Object { $_.Name })
@@ -1471,7 +1516,7 @@ function Step-Undo {
 function Show-Menu {
     Write-Host ''
     Write-Host '================================================================' -ForegroundColor Cyan
-    Write-Host '   Windows Server 2025 VPS：多人远程桌面 配置向导' -ForegroundColor Cyan
+    Write-Host '   Windows VPS：多人远程桌面 配置向导' -ForegroundColor Cyan
     Write-Host '================================================================' -ForegroundColor Cyan
     Write-Host '   1) 系统语言 → 简体中文'
     Write-Host ('   2) 远程桌面：端口 {0} / NLA / 防火墙' -f $RdpPort)
@@ -1491,8 +1536,8 @@ function Show-Menu {
 
 if (-not $NoAutoRun) {
     $os = Get-CimInstance Win32_OperatingSystem
-    if ($os.ProductType -eq 1 -or [int]$os.BuildNumber -lt 26100) {
-        Write-Note ('本脚本针对 Windows Server 2025；当前系统是 {0} (build {1})，部分步骤可能不适用。' -f $os.Caption, $os.BuildNumber)
+    if ([int]$os.BuildNumber -lt 26100) {
+        Write-Note ('本脚本针对 Windows Server 2025 和 Windows 11 24H2（含 Enterprise LTSC 2024）；当前系统是 {0} (build {1})，部分步骤可能不适用。' -f $os.Caption, $os.BuildNumber)
         if (-not (Read-YesNo '仍要继续？' $false)) { exit }
     }
 

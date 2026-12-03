@@ -41,6 +41,33 @@ Describe 'File and static integrity' {
     }
 }
 
+Describe 'Edition and language detection' {
+    It 'reports Chinese as applied only when system UI, system locale and session UI are all zh-CN' {
+        Mock Get-SystemPreferredUILanguage { return 'zh-CN' }
+        Mock Get-WinSystemLocale { return [pscustomobject]@{ Name = 'zh-CN' } }
+        Mock Get-UICulture { return [pscustomobject]@{ Name = 'zh-CN' } }
+        Test-ChineseApplied | Should Be $true
+
+        # en-US image right after menu 1, before the reboot: the session is still English
+        Mock Get-UICulture { return [pscustomobject]@{ Name = 'en-US' } }
+        Test-ChineseApplied | Should Be $false
+    }
+
+    It 'tells Windows Server from a client system by ProductType' {
+        $oldIsServer = $script:IsServer
+        try {
+            $script:IsServer = $null
+            Mock Get-CimInstance { return [pscustomobject]@{ ProductType = 1 } }
+            Test-ServerOs | Should Be $false
+
+            $script:IsServer = $null
+            Mock Get-CimInstance { return [pscustomobject]@{ ProductType = 3 } }
+            Test-ServerOs | Should Be $true
+        }
+        finally { $script:IsServer = $oldIsServer }
+    }
+}
+
 Describe 'Registry helper and undo round trip' {
     It 'writes registry values only when they differ' {
         $testKey = 'HKCU:\Software\SrvSetupPesterTest_' + [guid]::NewGuid().ToString('N')
