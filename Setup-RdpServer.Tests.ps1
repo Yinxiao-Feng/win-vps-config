@@ -48,6 +48,10 @@ Describe 'Edition and language detection' {
         Mock Get-UICulture { return [pscustomobject]@{ Name = 'zh-CN' } }
         Test-ChineseApplied | Should Be $true
 
+        # Windows actually returns zh-Hans-CN after Set-SystemPreferredUILanguage zh-CN
+        Mock Get-SystemPreferredUILanguage { return 'zh-Hans-CN' }
+        Test-ChineseApplied | Should Be $true
+
         # en-US image right after menu 1, before the reboot: the session is still English
         Mock Get-UICulture { return [pscustomobject]@{ Name = 'en-US' } }
         Test-ChineseApplied | Should Be $false
@@ -130,6 +134,56 @@ Describe 'Registry helper and undo round trip' {
         $original = [pscustomobject]@{ Alpha = 1; Beta = 'x'; Legacy = 'only in old baseline' }
         (Test-UndoEqual (ConvertTo-Snapshot ([ordered]@{ Alpha = 1; Beta = 'x'; Gamma = 'new' })) $original) | Should Be $true
         (Test-UndoEqual (ConvertTo-Snapshot ([ordered]@{ Alpha = 2; Beta = 'x'; Gamma = 'new' })) $original) | Should Be $false
+    }
+
+    Context 'RDP firewall rule' {
+        It 'configures SrvSetup-RDP-* strictly for the target port without adding 3389' {
+            $script:fwCalls = @()
+            Mock Test-Listening { return $true }
+            Mock Set-FwAllowRule {
+                param($Name, $DisplayName, $Protocol, $Ports)
+                $script:fwCalls += [pscustomobject]@{ Name = $Name; DisplayName = $DisplayName; Protocol = $Protocol; Ports = @($Ports) }
+            }
+
+            $ports = @(Set-RdpFirewall)
+            $ports.Count | Should Be 1
+            $ports[0] | Should Be $RdpPort
+            $script:fwCalls.Count | Should Be 2
+            ($script:fwCalls | Where-Object { $_.Name -eq 'SrvSetup-RDP-TCP' }).Ports -join ',' | Should Be ([string]$RdpPort)
+            ($script:fwCalls | Where-Object { $_.Name -eq 'SrvSetup-RDP-UDP' }).Ports -join ',' | Should Be ([string]$RdpPort)
+        }
+    }
+
+    Context 'ssh.config undo port sync' {
+        It 'updates SrvSetup-SSH-TCP to the restored port when undoing an existing sshd_config' {
+            $oldSshdConfig = $SshdConfig
+            $tempSshConfig = Join-Path $TestDrive 'sshd_config'
+            Set-Content -Path $tempSshConfig -Value "Port $SshPort`nPasswordAuthentication no" -Encoding UTF8
+            $SshdConfig = $tempSshConfig
+            try {
+                $script:syncedSsh = $null
+                $script:restartedSsh = $false
+                Mock Get-Service { return [pscustomobject]@{ Name = 'sshd'; Status = 'Running' } }
+                Mock Get-NetFirewallRule { param($Name) if ($Name -eq 'SrvSetup-SSH-TCP') { return [pscustomobject]@{ Name = 'SrvSetup-SSH-TCP' } }; return $null }
+                Mock Set-FwAllowRule {
+                    param($Name, $DisplayName, $Protocol, $Ports)
+                    $script:syncedSsh = [pscustomobject]@{ Name = $Name; Protocol = $Protocol; Ports = @($Ports) }
+                }
+                Mock Restart-Service { $script:restartedSsh = $true }
+                Mock Write-Info { }
+
+                $sshConfigItem = $UndoItems | Where-Object { $_.Id -eq 'ssh.config' }
+                & $sshConfigItem.Set ([pscustomobject]@{ Content = "Port 2222`nPasswordAuthentication yes`n" }) $sshConfigItem
+
+                ($null -ne $script:syncedSsh) | Should Be $true
+                $script:syncedSsh.Ports.Count | Should Be 1
+                $script:syncedSsh.Ports[0] | Should Be 2222
+                $script:restartedSsh | Should Be $true
+            }
+            finally {
+                $SshdConfig = $oldSshdConfig
+            }
+        }
     }
 }
 

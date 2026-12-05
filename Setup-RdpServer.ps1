@@ -273,7 +273,8 @@ function Test-ChineseApplied {
         $systemUi = ''
         if (Get-Command Get-SystemPreferredUILanguage -ErrorAction SilentlyContinue) { $systemUi = [string](Get-SystemPreferredUILanguage) }
         if (-not $systemUi) { $systemUi = [Globalization.CultureInfo]::InstalledUICulture.Name }
-        return ($systemUi -eq 'zh-CN' -and (Get-WinSystemLocale).Name -eq 'zh-CN' -and (Get-UICulture).Name -eq 'zh-CN')
+        $zhTags = @('zh-CN', 'zh-Hans-CN', 'zh-Hans')
+        return ($systemUi -in $zhTags -and (Get-WinSystemLocale).Name -in $zhTags -and (Get-UICulture).Name -in $zhTags)
     }
     catch { return $false }
 }
@@ -296,7 +297,7 @@ function Test-Listening([int]$Port) {
 # 创建或原地更新一条入站放行规则（已存在时不删除重建，避免出现空窗切断当前连接）
 function Set-FwAllowRule([string]$Name, [string]$DisplayName, [string]$Protocol, [int[]]$Ports) {
     if (Get-NetFirewallRule -Name $Name -ErrorAction SilentlyContinue) {
-        Set-NetFirewallRule -Name $Name -Enabled True -Action Allow -Protocol $Protocol -LocalPort $Ports | Out-Null
+        Set-NetFirewallRule -Name $Name -NewDisplayName $DisplayName -Enabled True -Action Allow -Protocol $Protocol -LocalPort $Ports | Out-Null
     }
     else {
         New-NetFirewallRule -Name $Name -DisplayName $DisplayName -Group $FwGroup -Direction Inbound -Action Allow `
@@ -304,12 +305,11 @@ function Set-FwAllowRule([string]$Name, [string]$DisplayName, [string]$Protocol,
     }
 }
 
-# 放行 RDP：目标端口，加上此刻仍在监听的旧端口（端口改动要到重启后才生效）。返回放行的端口。
-function Set-RdpFirewall {
-    $ports = @(@($RdpPort, (Get-RdpPort), 3389) | Select-Object -Unique | Where-Object { $_ -eq $RdpPort -or (Test-Listening $_) })
-    Set-FwAllowRule 'SrvSetup-RDP-TCP' 'Remote Desktop (TCP)' 'TCP' $ports
-    Set-FwAllowRule 'SrvSetup-RDP-UDP' 'Remote Desktop (UDP)' 'UDP' $ports
-    return $ports
+# 放行 RDP 目标端口（不动系统内置的 3389 规则，只新建/更新目标端口规则）
+function Set-RdpFirewall([int]$Port = $RdpPort) {
+    Set-FwAllowRule 'SrvSetup-RDP-TCP' ('Remote Desktop (TCP {0})' -f $Port) 'TCP' @($Port)
+    Set-FwAllowRule 'SrvSetup-RDP-UDP' ('Remote Desktop (UDP {0})' -f $Port) 'UDP' @($Port)
+    return @($Port)
 }
 
 # ---------------------------------------------------------------------------
@@ -364,9 +364,9 @@ function Step-Rdp {
     Set-RegGroup 'NLA / TLS / 加密级别' $RdpKey ([ordered]@{ UserAuthentication = 1; SecurityLayer = 2; MinEncryptionLevel = 3 })
     Set-RegGroup '连接保活' $TsPolicyKey ([ordered]@{ KeepAliveEnable = 1; KeepAliveInterval = 1 })
 
-    # 先放行新端口（以及仍在监听的旧端口），再改端口
+    # 不动系统内置的 3389 规则，只放行新端口，再改监听端口
     $ports = @(Set-RdpFirewall)
-    Write-Ok ('防火墙：已放行 TCP/UDP {0}' -f ($ports -join ', '))
+    Write-Ok ('防火墙：已新建/更新 TCP/UDP {0} 放行规则（未改动系统内置 3389 规则）' -f ($ports -join ', '))
 
     if (Set-RegIfNeeded $RdpKey 'PortNumber' $RdpPort) {
         $script:RebootNeeded = $true
@@ -943,7 +943,10 @@ function Step-Tweaks {
     if ($weak.Count -eq 0) { Write-Ok '防火墙已在所有配置文件上启用且默认拒绝入站。' }
     else {
         # 启用前先确保正在使用的远程端口有放行规则，避免把自己挡在外面
-        if ((Get-RegValue $TsKey 'fDenyTSConnections') -eq 0) { Set-RdpFirewall | Out-Null }
+        if ((Get-RegValue $TsKey 'fDenyTSConnections') -eq 0) {
+            $curRdpPort = Get-RdpPort
+            if ($curRdpPort -ne 3389) { Set-RdpFirewall $curRdpPort | Out-Null }
+        }
         $sshd = Get-Service -Name sshd -ErrorAction SilentlyContinue
         if ($sshd -and $sshd.Status -eq 'Running') { Set-FwAllowRule 'SrvSetup-SSH-TCP' 'OpenSSH Server (TCP)' 'TCP' (Get-SshPort) }
         Set-NetFirewallProfile -Profile Domain, Private, Public -Enabled True -DefaultInboundAction Block -DefaultOutboundAction Allow
@@ -1255,8 +1258,12 @@ $UndoItems = @(
                 return
             }
             [IO.File]::WriteAllText($SshdConfig, [string]$original.Content, (New-Object Text.UTF8Encoding $false))
+            $port = Get-SshPort
+            if (Get-NetFirewallRule -Name 'SrvSetup-SSH-TCP' -ErrorAction SilentlyContinue) {
+                Set-FwAllowRule 'SrvSetup-SSH-TCP' ('OpenSSH Server (TCP {0})' -f $port) 'TCP' @($port)
+            }
             if ($service -and $service.Status -eq 'Running') { Restart-Service sshd -Force }
-            Write-Info ('sshd 现在使用端口 {0}。' -f (Get-SshPort))
+            Write-Info ('sshd 现在使用端口 {0}。' -f $port)
         }
         Show = $FileShow
     }
