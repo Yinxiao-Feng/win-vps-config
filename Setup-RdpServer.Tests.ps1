@@ -185,6 +185,117 @@ Describe 'Registry helper and undo round trip' {
             }
         }
     }
+
+    Context 'Test-Rdp3389Allowed' {
+        It 'returns true only when an enabled inbound Allow TCP 3389 rule covers all profiles' {
+            $script:mockBuiltinRules = @()
+            function Get-NetFirewallRule {
+                param($Group, $Name, $ErrorAction)
+                if ($Group -eq $FwRdpBuiltin) { return $script:mockBuiltinRules }
+                return @()
+            }
+            function Get-NetFirewallPortFilter {
+                param([Parameter(ValueFromPipeline = $true)]$InputObject)
+                process { return [pscustomobject]@{ Protocol = $InputObject.Protocol; LocalPort = $InputObject.LocalPort } }
+            }
+
+            $script:mockBuiltinRules = @(
+                [pscustomobject]@{ Name = 'RD-Disabled'; Enabled = 'False'; Direction = 'Inbound'; Action = 'Allow'; Profile = 'Domain, Private, Public'; Protocol = 'TCP'; LocalPort = '3389' }
+                [pscustomobject]@{ Name = 'RD-PrivateOnly'; Enabled = 'True'; Direction = 'Inbound'; Action = 'Allow'; Profile = 'Private'; Protocol = 'TCP'; LocalPort = '3389' }
+                [pscustomobject]@{ Name = 'RD-Shadow'; Enabled = 'True'; Direction = 'Inbound'; Action = 'Allow'; Profile = 'Any'; Protocol = 'TCP'; LocalPort = 'Any' }
+            )
+            Test-Rdp3389Allowed | Should Be $false
+
+            $script:mockBuiltinRules += [pscustomobject]@{ Name = 'RD-Valid'; Enabled = 'True'; Direction = 'Inbound'; Action = 'Allow'; Profile = 'Domain, Private, Public'; Protocol = 'TCP'; LocalPort = '3389' }
+            Test-Rdp3389Allowed | Should Be $true
+        }
+    }
+
+    Context 'Step-Tweaks firewall guard when 3389 rule is missing' {
+        It 'creates temporary SrvSetup-RDP-3389-* rules before enabling firewall when 3389 is listening without allow rules' {
+            $script:eventsOrder = @()
+            Mock Get-NetFirewallProfile { return @([pscustomobject]@{ Name = 'Public'; Enabled = 'False'; DefaultInboundAction = 'Allow' }) }
+            Mock Get-RegValue { return 0 }
+            Mock Get-RdpPort { return 13389 }
+            Mock Test-Listening { param($Port) return ($Port -eq 3389) }
+            Mock Test-Rdp3389Allowed { return $false }
+            Mock Get-Service { return $null }
+            Mock Set-FwAllowRule {
+                param($Name, $DisplayName, $Protocol, $Ports)
+                $script:eventsOrder += ('fw:{0}:{1}' -f $Name, ($Ports -join ','))
+            }
+            Mock Set-NetFirewallProfile { $script:eventsOrder += 'profile:enable' }
+            Mock Get-NetFirewallRule { return @() }
+            Mock Get-PowerScheme { return $HighPerformanceScheme }
+            Mock Write-Title { }
+            Mock Write-Ok { }
+            Mock Write-Note { }
+
+            Step-Tweaks
+
+            ($script:eventsOrder -contains 'fw:SrvSetup-RDP-TCP:13389') | Should Be $true
+            ($script:eventsOrder -contains 'fw:SrvSetup-RDP-UDP:13389') | Should Be $true
+            ($script:eventsOrder -contains 'fw:SrvSetup-RDP-3389-TCP:3389') | Should Be $true
+            ($script:eventsOrder -contains 'fw:SrvSetup-RDP-3389-UDP:3389') | Should Be $true
+            $script:eventsOrder[-1] | Should Be 'profile:enable'
+        }
+    }
+
+    Context 'Step-Tweaks firewall guard when 3389 rule already exists' {
+        It 'skips SrvSetup-RDP-3389-* when an enabled 3389 allow rule already exists' {
+            $script:createdRuleNames = @()
+            Mock Get-NetFirewallProfile { return @([pscustomobject]@{ Name = 'Public'; Enabled = 'False'; DefaultInboundAction = 'Allow' }) }
+            Mock Get-RegValue { return 0 }
+            Mock Get-RdpPort { return 13389 }
+            Mock Test-Listening { param($Port) return ($Port -eq 3389) }
+            Mock Test-Rdp3389Allowed { return $true }
+            Mock Get-Service { return $null }
+            Mock Set-FwAllowRule {
+                param($Name, $DisplayName, $Protocol, $Ports)
+                $script:createdRuleNames += $Name
+            }
+            Mock Set-NetFirewallProfile { }
+            Mock Get-NetFirewallRule { return @() }
+            Mock Get-PowerScheme { return $HighPerformanceScheme }
+            Mock Write-Title { }
+            Mock Write-Ok { }
+            Mock Write-Note { }
+
+            Step-Tweaks
+
+            ($script:createdRuleNames -contains 'SrvSetup-RDP-TCP') | Should Be $true
+            ($script:createdRuleNames -contains 'SrvSetup-RDP-3389-TCP') | Should Be $false
+            ($script:createdRuleNames -contains 'SrvSetup-RDP-3389-UDP') | Should Be $false
+        }
+    }
+
+    Context 'fw.rules undo cleans temporary 3389 rules' {
+        It 'removes SrvSetup-RDP-3389-* once 3389 is no longer in use while keeping SrvSetup-RDP-* for active 13389' {
+            $script:removedRules = @()
+            Mock Get-RdpPort { return 13389 }
+            Mock Test-Listening { param($Port) return ($Port -eq 13389) }
+            Mock Get-Service { return $null }
+            Mock Get-NetFirewallRule {
+                return @(
+                    [pscustomobject]@{ Name = 'SrvSetup-RDP-TCP' }
+                    [pscustomobject]@{ Name = 'SrvSetup-RDP-UDP' }
+                    [pscustomobject]@{ Name = 'SrvSetup-RDP-3389-TCP' }
+                    [pscustomobject]@{ Name = 'SrvSetup-RDP-3389-UDP' }
+                )
+            }
+            Mock Remove-NetFirewallRule { param($Name) $script:removedRules += $Name }
+            Mock Write-Note { }
+
+            $fwItem = $UndoItems | Where-Object { $_.Id -eq 'fw.rules' }
+            $res = & $fwItem.Set ([pscustomobject]@{ Names = @() }) $fwItem
+
+            ($res -eq $false) | Should Be $true
+            ($script:removedRules -contains 'SrvSetup-RDP-3389-TCP') | Should Be $true
+            ($script:removedRules -contains 'SrvSetup-RDP-3389-UDP') | Should Be $true
+            ($script:removedRules -contains 'SrvSetup-RDP-TCP') | Should Be $false
+            ($script:removedRules -contains 'SrvSetup-RDP-UDP') | Should Be $false
+        }
+    }
 }
 
 Describe 'ServerGuard (guard.ps1) end to end' {

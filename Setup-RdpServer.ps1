@@ -123,6 +123,7 @@ $EdgePolicyKey  = 'HKLM:\SOFTWARE\Policies\Microsoft\Edge'
 $OpenSshKey     = 'HKLM:\SOFTWARE\OpenSSH'
 $PsExePath      = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
 $FwGroup        = 'ServerSetup'
+$FwRdpBuiltin   = '@FirewallAPI.dll,-28752'   # 内置 "Remote Desktop" 规则组（与显示语言无关）
 $FwFileSharing  = '@FirewallAPI.dll,-28502'   # 内置 "File and Printer Sharing" 规则组（与显示语言无关）
 $FwNetDiscovery = '@FirewallAPI.dll,-32752'   # 内置 "Network Discovery"
 $GuardDir       = Join-Path $env:ProgramFiles 'ServerGuard'
@@ -310,6 +311,24 @@ function Set-RdpFirewall([int]$Port = $RdpPort) {
     Set-FwAllowRule 'SrvSetup-RDP-TCP' ('Remote Desktop (TCP {0})' -f $Port) 'TCP' @($Port)
     Set-FwAllowRule 'SrvSetup-RDP-UDP' ('Remote Desktop (UDP {0})' -f $Port) 'UDP' @($Port)
     return @($Port)
+}
+
+# 检查系统是否已有覆盖全部配置文件且启用的 3389 入站 TCP 放行规则
+function Test-Rdp3389Allowed {
+    $candidates = @(
+        Get-NetFirewallRule -Group $FwRdpBuiltin -ErrorAction SilentlyContinue
+        Get-NetFirewallRule -Name 'SrvSetup-RDP-*' -ErrorAction SilentlyContinue
+    )
+    foreach ($rule in $candidates) {
+        if (-not $rule) { continue }
+        if ([string]$rule.Enabled -ne 'True' -or [string]$rule.Direction -ne 'Inbound' -or [string]$rule.Action -ne 'Allow') { continue }
+        $prof = [string]$rule.Profile
+        $profOk = ($prof -eq 'Any') -or ($prof -match '\bDomain\b' -and $prof -match '\bPrivate\b' -and $prof -match '\bPublic\b')
+        if (-not $profOk) { continue }
+        $pf = $rule | Get-NetFirewallPortFilter -ErrorAction SilentlyContinue
+        if ($pf -and [string]$pf.Protocol -eq 'TCP' -and (@($pf.LocalPort) -contains '3389')) { return $true }
+    }
+    return $false
 }
 
 # ---------------------------------------------------------------------------
@@ -942,10 +961,16 @@ function Step-Tweaks {
     $weak = @(Get-NetFirewallProfile | Where-Object { [string]$_.Enabled -ne 'True' -or [string]$_.DefaultInboundAction -eq 'Allow' })
     if ($weak.Count -eq 0) { Write-Ok '防火墙已在所有配置文件上启用且默认拒绝入站。' }
     else {
-        # 启用前先确保正在使用的远程端口有放行规则，避免把自己挡在外面
+        # 启用前先确保已配置的端口与当前实际监听的 RDP 端口均有放行规则，避免把自己挡在外面
         if ((Get-RegValue $TsKey 'fDenyTSConnections') -eq 0) {
             $curRdpPort = Get-RdpPort
             if ($curRdpPort -ne 3389) { Set-RdpFirewall $curRdpPort | Out-Null }
+            if ((Test-Listening $RdpPort) -and $curRdpPort -ne $RdpPort) { Set-RdpFirewall $RdpPort | Out-Null }
+            if ((Test-Listening 3389) -and -not (Test-Rdp3389Allowed)) {
+                Set-FwAllowRule 'SrvSetup-RDP-3389-TCP' 'Remote Desktop (temporary TCP 3389)' 'TCP' @(3389)
+                Set-FwAllowRule 'SrvSetup-RDP-3389-UDP' 'Remote Desktop (temporary UDP 3389)' 'UDP' @(3389)
+                Write-Note '检测到 3389 端口正在监听但系统未启用 3389 放行规则，已临时添加 SrvSetup-RDP-3389-* 防止当前连接中断（重启改用新端口后可在菜单 R 中清理）。'
+            }
         }
         $sshd = Get-Service -Name sshd -ErrorAction SilentlyContinue
         if ($sshd -and $sshd.Status -eq 'Running') { Set-FwAllowRule 'SrvSetup-SSH-TCP' 'OpenSSH Server (TCP)' 'TCP' (Get-SshPort) }
@@ -1405,12 +1430,18 @@ $UndoItems = @(
             param($original, $src)
             # 仍在使用的端口对应的规则先不删，否则会把自己挡在外面
             $rdpInUse = ((Get-RdpPort) -eq $RdpPort) -or (Test-Listening $RdpPort)
+            $rdp3389InUse = ((Get-RdpPort) -eq 3389) -or (Test-Listening 3389)
             $sshd = Get-Service -Name sshd -ErrorAction SilentlyContinue
             $sshInUse = [bool]($sshd -and $sshd.Status -eq 'Running' -and (Get-SshPort) -eq $SshPort)
             $kept = @()
             foreach ($rule in @(Get-NetFirewallRule -Name 'SrvSetup-*' -ErrorAction SilentlyContinue)) {
                 if (@($original.Names) -contains $rule.Name) { continue }
-                if (($rule.Name -like 'SrvSetup-RDP-*' -and $rdpInUse) -or ($rule.Name -like 'SrvSetup-SSH-*' -and $sshInUse)) { $kept += $rule.Name; continue }
+                if (($rule.Name -like 'SrvSetup-RDP-3389-*' -and $rdp3389InUse) -or
+                    ($rule.Name -like 'SrvSetup-RDP-*' -and $rule.Name -notlike 'SrvSetup-RDP-3389-*' -and $rdpInUse) -or
+                    ($rule.Name -like 'SrvSetup-SSH-*' -and $sshInUse)) {
+                    $kept += $rule.Name
+                    continue
+                }
                 Remove-NetFirewallRule -Name $rule.Name
             }
             if ($kept.Count -gt 0) {
